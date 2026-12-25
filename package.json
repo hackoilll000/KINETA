@@ -17,9 +17,11 @@
     "preview": "vite preview",
     "clean": "rm -rf dist packages/*/dist",
     "lint": "tsc -b packages/kineta-physics packages/kineta-schema packages/kineta-render packages/kineta-mcp && tsc --noEmit",
-    "verify": "tsx scripts/verify-determinism.ts"
+    "verify": "tsx scripts/verify-determinism.ts",
+    "kineta": "tsx cli/kineta.ts"
   },
   "dependencies": {
+    "@kineta/mcp": "*",
     "@tailwindcss/vite": "^4.3.3",
     "@vitejs/plugin-react": "^6.1.1",
     "lucide-react": "^0.546.0",

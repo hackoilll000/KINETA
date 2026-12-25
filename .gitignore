@@ -10,5 +10,7 @@ target/
 *.log
 .env*
 !.env.example
-output/*.mp4
-output/*.webm
+*.mp4
+*.webm
+output/
+temp/

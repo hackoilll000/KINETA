@@ -1,14 +1,11 @@
-# KINETA
-> Deterministic, offline-first 2D/2.5D/2.7D/3D/Particles motion graphics & video engine built for AI agents and creators (Apache-2.0).
+# KINETA Motion Engine
 
-## Key Files
-- Schema (Draft 2020-12): packages/kineta-schema/schema/kineta.schema.json
-- Deterministic Physics Solver: packages/kineta-physics/src/solver.ts
-- TypeScript Types & Evaluator: packages/kineta-schema/src/types.ts, packages/kineta-schema/src/evaluator.ts
-- Path-Aware Validator: packages/kineta-schema/src/validator.ts
-- Unified 3-Tier Renderer (WebGPU/WebGL2/CPU): packages/kineta-render/src/renderer.ts
-- Native MCP Server: packages/kineta-mcp/src/server.ts
-- Rust CLI, Blake3 Cache & FFmpeg Muxer: crates/kineta-core/src/main.rs, crates/kineta-core/src/cache.rs, crates/kineta-core/src/ffmpeg.rs
-- Python JSON-RPC Bridge: plugins/kineta-bridge/kineta_bridge.py
-- Templates: examples/showcase.kineta.json, examples/physics-27d-showcase.kineta.json, examples/vertical-short.kineta.json, examples/tech-explainer.kineta.json
-- Agent Guides: AGENTS.md, SKILL.md
+> KINETA is an offline-first, deterministic 2D/2.5D/2.7D/3D motion graphics and video engine built for AI agents and creators.
+
+## Documentation & Specs
+- [Scene Specification (`docs/KINETA_SCENE_SPEC.md`)](docs/KINETA_SCENE_SPEC.md) - Complete JSON scene schema guide for AI agents.
+- [Starter Scene (`examples/axm_launch_scene.json`)](examples/axm_launch_scene.json) - Ready-to-render starter scene.
+
+## Headless CLI Commands
+- Validate scene: `npm run kineta -- validate <scene.json>`
+- Render video: `npm run kineta -- render <scene.json> --out <output.mp4>`

@@ -1,0 +1,224 @@
+{
+  "$schema": "https://raw.githubusercontent.com/hackoilll000/kineta/main/packages/kineta-schema/schema/kineta.schema.json",
+  "version": "1.0",
+  "meta": {
+    "title": "AXM Launch KINETA Showcase",
+    "author": "AYUSH MONDAL",
+    "description": "Ready-to-render starter scene showcasing KINETA v1.0 motion primitives, 3D meshes, 2.5D glass cards, and kinetic typography.",
+    "seed": 42
+  },
+  "canvas": {
+    "width": 1920,
+    "height": 1080,
+    "fps": 30,
+    "durationSeconds": 4.0,
+    "backgroundColor": "#0b0d12",
+    "shutterAngle": 180,
+    "motionBlurSamples": 4
+  },
+  "camera": {
+    "position": [0, 40, 1180],
+    "target": [0, 0, 0],
+    "fov": 44,
+    "rigMode": "free",
+    "dof": {
+      "enabled": true,
+      "focalDistance": 1180,
+      "aperture": 1.4,
+      "maxBlur": 6
+    },
+    "shake": {
+      "enabled": false,
+      "amplitude": 0,
+      "frequency": 1.8,
+      "seed": 77
+    }
+  },
+  "lights": [
+    {
+      "id": "key_light",
+      "type": "directional",
+      "color": "#ffffff",
+      "intensity": 1.2,
+      "direction": [-0.5, -0.8, -0.5],
+      "castShadow": true
+    },
+    {
+      "id": "rim_light",
+      "type": "point",
+      "color": "#38bdf8",
+      "intensity": 1.8,
+      "position": [400, 300, 400]
+    }
+  ],
+  "environment": {
+    "skyTopColor": "#121824",
+    "skyBottomColor": "#0b0d12",
+    "fog": {
+      "enabled": true,
+      "color": "#0b0d12",
+      "near": 800,
+      "far": 2200
+    },
+    "bloom": {
+      "enabled": true,
+      "threshold": 0.82,
+      "intensity": 0.45
+    },
+    "postProcess": {
+      "toneMapping": "aces",
+      "exposure": 1.1,
+      "contrast": 1.15,
+      "saturation": 1.08,
+      "vignette": 0.35,
+      "filmGrain": 0.04
+    }
+  },
+  "scenes": [
+    {
+      "id": "launch_scene_1",
+      "name": "AXM Launch Motion Sequence",
+      "startSec": 0.0,
+      "endSec": 4.0,
+      "layers": [
+        {
+          "id": "center_mesh",
+          "name": "Central PBR TorusKnot",
+          "kind": "3d",
+          "startSec": 0.0,
+          "endSec": 4.0,
+          "visible": true,
+          "transform": {
+            "position": [0, 0, 0],
+            "rotation": [15, 0, 0],
+            "scale": [1, 1, 1]
+          },
+          "meshType": "torusKnot",
+          "radius": 220,
+          "height": 70,
+          "radialSegments": 48,
+          "segments": 128,
+          "material": {
+            "color": "#38bdf8",
+            "metalness": 0.85,
+            "roughness": 0.18,
+            "emissive": "#0284c7",
+            "emissiveIntensity": 0.25,
+            "shadingModel": "pbr",
+            "rimColor": "#7dd3fc",
+            "rimPower": 3.0,
+            "rimIntensity": 0.8
+          },
+          "keyframes": [
+            {
+              "timeSec": 0.0,
+              "easing": "easeInOutCubic",
+              "properties": {
+                "rotation": [0, 0, 0],
+                "scale": [0.6, 0.6, 0.6]
+              }
+            },
+            {
+              "timeSec": 4.0,
+              "easing": "easeInOutCubic",
+              "properties": {
+                "rotation": [360, 360, 180],
+                "scale": [1.1, 1.1, 1.1]
+              }
+            }
+          ]
+        },
+        {
+          "id": "headline_text",
+          "name": "Kinetic Headline",
+          "kind": "2d",
+          "startSec": 0.2,
+          "endSec": 4.0,
+          "visible": true,
+          "transform": {
+            "position": [0, 320, 120],
+            "rotation": [0, 0, 0],
+            "scale": [1, 1, 1]
+          },
+          "text": {
+            "content": "KINETA v1.0 · AXM-LANG READY",
+            "fontSize": 52,
+            "fontWeight": 700,
+            "align": "center",
+            "color": "#f8fafc",
+            "staggerBy": "word",
+            "staggerDelaySec": 0.08
+          },
+          "keyframes": [
+            {
+              "timeSec": 0.2,
+              "easing": "power4.out",
+              "properties": {
+                "position": [0, 350, 120],
+                "opacity": 0
+              }
+            },
+            {
+              "timeSec": 0.8,
+              "easing": "power4.out",
+              "properties": {
+                "position": [0, 320, 120],
+                "opacity": 1
+              }
+            }
+          ]
+        },
+        {
+          "id": "glass_hud",
+          "name": "Frosted Parallax HUD",
+          "kind": "2.5d",
+          "planeType": "glassCard",
+          "startSec": 0.5,
+          "endSec": 4.0,
+          "visible": true,
+          "width": 420,
+          "height": 140,
+          "cornerRadius": 16,
+          "title": "DETERMINISTIC SIM",
+          "subtitle": "100% Bit-Exact Parity",
+          "metricValue": "60 FPS",
+          "metricLabel": "Multi-Core Worker Pool",
+          "accentColor": "#38bdf8",
+          "glass": {
+            "blur": 16,
+            "tint": "#1e293b",
+            "opacity": 0.75,
+            "borderColor": "#38bdf8",
+            "borderWidth": 1.5
+          },
+          "transform": {
+            "position": [-520, -280, 180],
+            "rotation": [0, 0, 0],
+            "scale": [1, 1, 1]
+          }
+        },
+        {
+          "id": "particle_sparks",
+          "name": "Seeded Particle Sparks",
+          "kind": "particles",
+          "preset": "sparks",
+          "startSec": 0.0,
+          "endSec": 4.0,
+          "visible": true,
+          "emitterPosition": [0, -100, 0],
+          "emitRate": 120,
+          "maxParticles": 500,
+          "lifetimeSec": 1.5,
+          "colorStart": "#38bdf8",
+          "colorEnd": "#fbbf24",
+          "seed": 1337,
+          "transform": {
+            "position": [0, 0, 0],
+            "rotation": [0, 0, 0],
+            "scale": [1, 1, 1]
+          }
+        }
+      ]
+    }
+  ]
+}

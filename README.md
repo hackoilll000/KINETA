@@ -90,22 +90,21 @@ Or launch via the Rust CLI (after `cargo build --release --manifest-path crates/
 
 ## Quick Start
 
-### 1. Interactive Web Studio (Desktop & Mobile Browser)
+### 1. Headless CLI Video Renderer (AI Agents & Automation)
+
+```bash
+npm install
+npm run kineta -- validate examples/axm_launch_scene.json
+npm run kineta -- render examples/axm_launch_scene.json --out output.mp4
+```
+
+### 2. Interactive Web Studio
 
 ```bash
 npm install
 npm run lint
-npm run verify
+npm run build
 npm run dev
-```
-
-### 2. Native Rust CLI (`crates/kineta-core`)
-
-```bash
-cargo build --release --manifest-path crates/kineta-core/Cargo.toml
-./target/release/kineta doctor --json
-./target/release/kineta validate examples/showcase.kineta.json --json
-./target/release/kineta render examples/showcase.kineta.json -o output.mp4 --backend auto --max-memory-mb 512 --json
 ```
 
 ### 3. Android Termux (ARM64 Low-Memory)
