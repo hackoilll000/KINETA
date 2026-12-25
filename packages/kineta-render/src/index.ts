@@ -9,3 +9,11 @@ export * from './webgl2Pipeline';
 export * from './cpuFallback';
 export * from './renderer';
 export * from './exporter';
+export * from './workerPool';
+export * from './axmExporter';
+export * from './benchmark';
+
+export * from './workerPool';
+export * from './axmExporter';
+export * from './benchmark';
+

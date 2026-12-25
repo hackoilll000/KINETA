@@ -1,6 +1,8 @@
 import { getTotalFrameCount, type KinetaProject } from '@kineta/schema';
 import { KinetaRenderer } from './renderer';
 import type { RenderBackend } from './wgslShaders';
+import { KinetaWorkerPool } from './workerPool';
+import { KinetaWorkerPool } from './workerPool';
 
 export interface ExportProgress {
   currentFrame: number;
@@ -313,11 +315,13 @@ async function exportViaWebCodecs(
 
   encoder.configure(chosenConfig);
 
+  const workerPool = new KinetaWorkerPool({ maxCachedFrames: 32 });
   const frameDurUs = Math.round(1_000_000 / fps);
   const keyInterval = Math.max(1, Math.round(fps * 2));
+  const batchSize = Math.max(4, workerPool.getWorkerCount() * 2);
 
   try {
-    for (let f = 0; f < totalFrames; f++) {
+    for (let batchStart = 0; batchStart < totalFrames; batchStart += batchSize) {
       if (signal?.aborted) {
         throw new Error('Export cancelled by user.');
       }
@@ -325,31 +329,51 @@ async function exportViaWebCodecs(
         throw encodeError;
       }
 
-      renderer.renderFrame(project, f, {
-        backend,
-        showSafeFrames: false,
-        showDepthGrid: false,
-      });
+      const indices: number[] = [];
+      const batchEnd = Math.min(totalFrames, batchStart + batchSize);
+      for (let f = batchStart; f < batchEnd; f++) {
+        indices.push(f);
+      }
 
-      const timestampUs = Math.round((f * 1_000_000) / fps);
-      const videoFrame = new VideoFrame(offscreen, {
-        timestamp: timestampUs,
-        duration: frameDurUs,
-      });
-      encoder.encode(videoFrame, { keyFrame: f % keyInterval === 0 });
-      videoFrame.close();
+      const prefetched = await workerPool.prefetchFrames(project, indices);
 
-      onProgress({
-        currentFrame: f + 1,
-        totalFrames,
-        percent: Math.round(((f + 1) / totalFrames) * 100),
-        phase: 'rendering',
-      });
+      for (let i = 0; i < indices.length; i++) {
+        const f = indices[i];
+        if (signal?.aborted) {
+          throw new Error('Export cancelled by user.');
+        }
+        if (encodeError) {
+          throw encodeError;
+        }
 
-      if (encoder.encodeQueueSize > 8) {
-        await encoder.flush();
-      } else if (f % 4 === 3) {
-        await nextAnimationFrame();
+        renderer.renderFrame(project, f, {
+          backend,
+          showSafeFrames: false,
+          showDepthGrid: false,
+          evaluated: prefetched[i],
+          workerEvaluated: workerPool.isUsingWorkers(),
+        });
+
+        const timestampUs = Math.round((f * 1_000_000) / fps);
+        const videoFrame = new VideoFrame(offscreen, {
+          timestamp: timestampUs,
+          duration: frameDurUs,
+        });
+        encoder.encode(videoFrame, { keyFrame: f % keyInterval === 0 });
+        videoFrame.close();
+
+        onProgress({
+          currentFrame: f + 1,
+          totalFrames,
+          percent: Math.round(((f + 1) / totalFrames) * 100),
+          phase: 'rendering',
+        });
+
+        if (encoder.encodeQueueSize > 8) {
+          await encoder.flush();
+        } else if (f % 4 === 3) {
+          await nextAnimationFrame();
+        }
       }
     }
 
@@ -368,6 +392,7 @@ async function exportViaWebCodecs(
     if (encoder.state !== 'closed') {
       encoder.close();
     }
+    workerPool.dispose();
     renderer.dispose();
   }
 

@@ -5,8 +5,10 @@ import physics27dJson from '@/examples/physics-27d-showcase.kineta.json';
 import showcaseJson from '@/examples/showcase.kineta.json';
 import techExplainerJson from '@/examples/tech-explainer.kineta.json';
 import verticalJson from '@/examples/vertical-short.kineta.json';
+import { run1080pStressBenchmark, type BenchmarkResult } from '@/packages/kineta-render/src/benchmark';
 import { KinetaRenderer, type RenderStats } from '@/packages/kineta-render/src/renderer';
 import type { RenderBackend } from '@/packages/kineta-render/src/wgslShaders';
+import { KinetaWorkerPool, type WorkerPoolStats } from '@/packages/kineta-render/src/workerPool';
 import { getTotalFrameCount } from '@/packages/kineta-schema/src/evaluator';
 import type { KinetaProject, ValidationIssue } from '@/packages/kineta-schema/src/types';
 import { validateKinetaProject } from '@/packages/kineta-schema/src/validator';
@@ -66,10 +68,16 @@ export default function App() {
 
   const [mobileTab, setMobileTab] = useState<MobileTab>('timeline');
   const [exportOpen, setExportOpen] = useState(false);
+  const [hudOpen, setHudOpen] = useState(false);
   const [renderStats, setRenderStats] = useState<RenderStats | null>(null);
+  const [workerStats, setWorkerStats] = useState<WorkerPoolStats | null>(null);
+  const [liveFps, setLiveFps] = useState(0);
 
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const rendererRef = useRef<KinetaRenderer | null>(null);
+  const workerPoolRef = useRef<KinetaWorkerPool | null>(null);
+  const lastRenderAtRef = useRef<number>(0);
+  const fpsSmoothRef = useRef<number>(0);
 
   const totalFrames = useMemo(() => getTotalFrameCount(project), [project]);
 
@@ -164,37 +172,117 @@ export default function App() {
     applyProjectUpdate(next);
   };
 
-  // Initialize deterministic renderer once canvas mounts
+  // Initialize deterministic renderer and multi-core worker evaluation pool once
   useEffect(() => {
     if (!canvasRef.current) return;
     const renderer = new KinetaRenderer(canvasRef.current);
+    const pool = new KinetaWorkerPool();
     rendererRef.current = renderer;
+    workerPoolRef.current = pool;
+    setWorkerStats(pool.getStats());
     return () => {
+      pool.dispose();
+      workerPoolRef.current = null;
       renderer.dispose();
       rendererRef.current = null;
     };
   }, []);
 
-  // Render exact deterministic frame whenever state updates
+  // Render exact deterministic frame using cached/worker-evaluated state + lookahead prefetch
   useEffect(() => {
-    if (!rendererRef.current) return;
-    const stats = rendererRef.current.renderFrame(project, currentFrame, {
-      backend,
-      showSafeFrames,
-      showDepthGrid,
-      cameraOrbitOffset: orbitOffset,
-      cameraZoomScale: zoomScale,
-    });
-    setRenderStats(stats);
+    const renderer = rendererRef.current;
+    if (!renderer) return;
+    const pool = workerPoolRef.current;
+    let cancelled = false;
+
+    const recordFps = () => {
+      const now = performance.now();
+      const prev = lastRenderAtRef.current;
+      lastRenderAtRef.current = now;
+      if (isPlaying && prev > 0) {
+        const dt = now - prev;
+        if (dt > 1 && dt < 500) {
+          const instFps = 1000 / dt;
+          fpsSmoothRef.current = fpsSmoothRef.current > 0 ? fpsSmoothRef.current * 0.8 + instFps * 0.2 : instFps;
+          setLiveFps(fpsSmoothRef.current);
+        }
+      }
+    };
+
+    const cached = pool?.getCachedFrame(project, currentFrame) ?? null;
+    if (cached || !pool?.isUsingWorkers()) {
+      const stats = renderer.renderFrame(project, currentFrame, {
+        backend,
+        showSafeFrames,
+        showDepthGrid,
+        cameraOrbitOffset: orbitOffset,
+        cameraZoomScale: zoomScale,
+        evaluated: cached?.evaluated,
+        evalTimeMs: cached?.evalTimeMs,
+        workerEvaluated: cached?.fromWorker ?? false,
+      });
+      setRenderStats(stats);
+      if (pool) setWorkerStats(pool.getStats());
+      recordFps();
+    } else {
+      // Offload heavy frame evaluation to worker pool without blocking main UI thread
+      void pool.evaluateFrame(project, currentFrame).then((res) => {
+        if (cancelled || !rendererRef.current) return;
+        const stats = rendererRef.current.renderFrame(project, currentFrame, {
+          backend,
+          showSafeFrames,
+          showDepthGrid,
+          cameraOrbitOffset: orbitOffset,
+          cameraZoomScale: zoomScale,
+          evaluated: res.evaluated,
+          evalTimeMs: res.evalTimeMs,
+          workerEvaluated: res.fromWorker,
+        });
+        setRenderStats(stats);
+        setWorkerStats(pool.getStats());
+        recordFps();
+      });
+    }
+
+    // Lookahead prefetch upcoming frames across worker cores during active playback
+    if (isPlaying && pool?.isUsingWorkers() && totalFrames > 1) {
+      const lookahead: number[] = [];
+      const count = Math.min(6, totalFrames - 1);
+      for (let i = 1; i <= count; i++) {
+        lookahead.push((currentFrame + i) % totalFrames);
+      }
+      void pool.prefetchFrames(project, lookahead);
+    }
+
+    return () => {
+      cancelled = true;
+    };
   }, [
     project,
     currentFrame,
+    isPlaying,
+    totalFrames,
     backend,
     showSafeFrames,
     showDepthGrid,
     orbitOffset,
     zoomScale,
   ]);
+
+  const handleRunBenchmark = useCallback(
+    async (onProgress: (label: string) => void): Promise<BenchmarkResult> => {
+      const pool = workerPoolRef.current ?? new KinetaWorkerPool();
+      const ownsPool = !workerPoolRef.current;
+      try {
+        const res = await run1080pStressBenchmark(project, pool, backend, onProgress);
+        setWorkerStats(pool.getStats());
+        return res;
+      } finally {
+        if (ownsPool) pool.dispose();
+      }
+    },
+    [project, backend]
+  );
 
   // Real-time preview playback stepper using deterministic frame intervals
   useEffect(() => {
@@ -278,6 +366,11 @@ export default function App() {
             onChangeOrbit={setOrbitOffset}
             zoomScale={zoomScale}
             onChangeZoom={setZoomScale}
+            hudOpen={hudOpen}
+            onToggleHud={() => setHudOpen((v) => !v)}
+            liveFps={isPlaying ? liveFps : 0}
+            workerStats={workerStats}
+            onRunBenchmark={handleRunBenchmark}
           />
 
           <InspectorPane
@@ -326,6 +419,11 @@ export default function App() {
             onChangeOrbit={setOrbitOffset}
             zoomScale={zoomScale}
             onChangeZoom={setZoomScale}
+            hudOpen={hudOpen}
+            onToggleHud={() => setHudOpen((v) => !v)}
+            liveFps={isPlaying ? liveFps : 0}
+            workerStats={workerStats}
+            onRunBenchmark={handleRunBenchmark}
           />
         </div>
 

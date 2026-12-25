@@ -1,7 +1,10 @@
-import { Grid3x3, Maximize2, RotateCcw, Scan } from 'lucide-react';
+import { Activity, Grid3x3, Maximize2, RotateCcw, Scan } from 'lucide-react';
 import { useRef, useState } from 'react';
+import type { BenchmarkResult } from '@/packages/kineta-render/src/benchmark';
 import type { RenderStats } from '@/packages/kineta-render/src/renderer';
 import type { RenderBackend } from '@/packages/kineta-render/src/wgslShaders';
+import type { WorkerPoolStats } from '@/packages/kineta-render/src/workerPool';
+import { PerformanceHud } from './PerformanceHud';
 
 interface ViewportPaneProps {
   canvasRef: React.RefObject<HTMLCanvasElement | null>;
@@ -20,6 +23,11 @@ interface ViewportPaneProps {
   onChangeOrbit: (next: [number, number]) => void;
   zoomScale: number;
   onChangeZoom: (next: number) => void;
+  hudOpen: boolean;
+  onToggleHud: () => void;
+  liveFps: number;
+  workerStats: WorkerPoolStats | null;
+  onRunBenchmark: (onProgress: (label: string) => void) => Promise<BenchmarkResult>;
 }
 
 export function ViewportPane({
@@ -39,6 +47,11 @@ export function ViewportPane({
   onChangeOrbit,
   zoomScale,
   onChangeZoom,
+  hudOpen,
+  onToggleHud,
+  liveFps,
+  workerStats,
+  onRunBenchmark,
 }: ViewportPaneProps) {
   const draggingRef = useRef<{ x: number; y: number; startOrbit: [number, number] } | null>(null);
   const [isDragging, setIsDragging] = useState(false);
@@ -150,6 +163,34 @@ export function ViewportPane({
             <Scan className="w-3.5 h-3.5" aria-hidden="true" />
           </button>
 
+          <button
+            type="button"
+            onClick={onToggleHud}
+            title="Toggle Performance HUD"
+            aria-pressed={hudOpen}
+            className={`p-1.5 rounded-md border transition-colors cursor-pointer ${
+              hudOpen
+                ? 'bg-[#E2E4E9] text-[#121214] border-transparent'
+                : 'bg-[#121214] text-[#8E929B] border-[#F5F5F0]/[0.08] hover:text-[#F5F5F0]'
+            }`}
+          >
+            <Activity className="w-3.5 h-3.5" aria-hidden="true" />
+          </button>
+
+          <button
+            type="button"
+            onClick={onToggleHud}
+            title="Toggle Performance HUD"
+            aria-pressed={hudOpen}
+            className={`p-1.5 rounded-md border transition-colors cursor-pointer ${
+              hudOpen
+                ? 'bg-[#E2E4E9] text-[#121214] border-transparent'
+                : 'bg-[#121214] text-[#8E929B] border-[#F5F5F0]/[0.08] hover:text-[#F5F5F0]'
+            }`}
+          >
+            <Activity className="w-3.5 h-3.5" aria-hidden="true" />
+          </button>
+
           {hasCustomOrbit && (
             <button
               type="button"
@@ -166,6 +207,14 @@ export function ViewportPane({
           )}
         </div>
       </div>
+
+      <PerformanceHud
+        open={hudOpen}
+        liveFps={liveFps}
+        renderStats={renderStats}
+        workerStats={workerStats}
+        onRunBenchmark={onRunBenchmark}
+      />
 
       {/* Main Canvas Stage */}
       <div

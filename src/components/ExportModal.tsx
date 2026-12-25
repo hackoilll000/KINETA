@@ -1,5 +1,10 @@
-import { Check, Copy, Download, Film, Image as ImageIcon, X } from 'lucide-react';
+import { Check, Code2, Copy, Download, Film, Image as ImageIcon, X } from 'lucide-react';
 import { useRef, useState } from 'react';
+import {
+  buildAxmCliSnippet,
+  exportProjectToAxm,
+  getAxmProjectSlug,
+} from '@/packages/kineta-render/src/axmExporter';
 import {
   exportDeterministicWebM,
   exportSingleFramePng,
@@ -29,16 +34,14 @@ export function ExportModal({
   const [progress, setProgress] = useState<ExportProgress | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [copiedCli, setCopiedCli] = useState(false);
+  const [copiedAxm, setCopiedAxm] = useState(false);
   const abortRef = useRef<AbortController | null>(null);
 
   if (!open) return null;
 
-  const slug = project.meta.title
-    .toLowerCase()
-    .replace(/[^a-z0-9]+/g, '-')
-    .replace(/(^-|-$)/g, '') || 'kineta-scene';
-
+  const slug = getAxmProjectSlug(project);
   const cliCommand = `kineta render ${slug}.kineta.json -o ${slug}.mp4 --backend ${backend} --max-memory-mb 512`;
+  const axmCommand = buildAxmCliSnippet(slug);
 
   const handleDownloadFrame = () => {
     if (!canvasRef.current) return;
@@ -80,6 +83,48 @@ export function ExportModal({
       await navigator.clipboard.writeText(cliCommand);
       setCopiedCli(true);
       setTimeout(() => setCopiedCli(false), 1600);
+    } catch {
+      // Clipboard unavailable
+    }
+  };
+
+  const handleExportAxm = () => {
+    const source = exportProjectToAxm(project);
+    const blob = new Blob([source], { type: 'text/plain;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `${slug}.axm`;
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(url), 4000);
+  };
+
+  const handleCopyAxm = async () => {
+    try {
+      await navigator.clipboard.writeText(axmCommand);
+      setCopiedAxm(true);
+      setTimeout(() => setCopiedAxm(false), 1600);
+    } catch {
+      // Clipboard unavailable
+    }
+  };
+
+  const handleExportAxm = () => {
+    const source = exportProjectToAxm(project);
+    const blob = new Blob([source], { type: 'text/plain;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `${slug}.axm`;
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(url), 4000);
+  };
+
+  const handleCopyAxm = async () => {
+    try {
+      await navigator.clipboard.writeText(axmCommand);
+      setCopiedAxm(true);
+      setTimeout(() => setCopiedAxm(false), 1600);
     } catch {
       // Clipboard unavailable
     }
@@ -225,6 +270,40 @@ export function ExportModal({
                 <span>Save .kineta.json</span>
               </button>
             </div>
+          </div>
+
+          <div className="pt-2 border-t border-[#F5F5F0]/[0.08] space-y-2">
+            <div className="flex items-center justify-between gap-2">
+              <span className="inline-flex items-center gap-1.5 text-xs font-medium text-[#F5F5F0]">
+                <Code2 className="w-3.5 h-3.5 text-[#E2E4E9]" aria-hidden="true" />
+                AXM-LANG v4.1.0 Native Bridge
+              </span>
+              <div className="flex items-center gap-2.5">
+                <button
+                  type="button"
+                  onClick={handleCopyAxm}
+                  className="inline-flex items-center gap-1 text-[11px] text-[#8E929B] hover:text-[#F5F5F0] cursor-pointer"
+                >
+                  {copiedAxm ? (
+                    <Check className="w-3 h-3 text-[#E2E4E9]" aria-hidden="true" />
+                  ) : (
+                    <Copy className="w-3 h-3" aria-hidden="true" />
+                  )}
+                  <span>{copiedAxm ? 'Copied' : 'Copy'}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={handleExportAxm}
+                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-[#121214] border border-[#F5F5F0]/[0.14] text-[11px] font-medium text-[#E2E4E9] hover:border-[#E2E4E9]/50 cursor-pointer"
+                >
+                  <Download className="w-3 h-3" aria-hidden="true" />
+                  <span>Export Scene to AXM (.axm)</span>
+                </button>
+              </div>
+            </div>
+            <pre className="p-2.5 rounded-lg bg-[#121214] border border-[#F5F5F0]/[0.08] text-[11px] font-mono text-[#E2E4E9] overflow-x-auto">
+              {axmCommand}
+            </pre>
           </div>
 
           <div className="pt-2 border-t border-[#F5F5F0]/[0.08] flex items-center justify-between gap-3 text-[11px] text-[#8E929B]">

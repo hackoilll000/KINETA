@@ -20,14 +20,19 @@ import {
 } from '@kineta/schema';
 import { render3DMeshSoftware } from './cpuFallback';
 import {
-  mat4LookAt,
-  mat4Multiply,
-  mat4Perspective,
+  mat4LookAtInto,
+  mat4MultiplyInto,
+  mat4PerspectiveInto,
   projectWorldPoint,
   type Mat4,
 } from './math3d';
 import { computeStickmanGeometry } from './stickman27d';
-import { morphSvgPolylines, parseSvgPathToPolylines, trimSvgPolylines } from './svgPaths';
+import {
+  morphSvgPolylines,
+  parseSvgPathToPolylines,
+  trimSvgPolylines,
+  type SvgPolyline,
+} from './svgPaths';
 import { parseHexColorRgb, WebGL2MeshPipeline } from './webgl2Pipeline';
 import { WebGPUMeshPipeline } from './webgpuPipeline';
 import type { RenderBackend } from './wgslShaders';
@@ -39,6 +44,14 @@ export interface RenderOptions {
   showDepthGrid?: boolean;
   cameraOrbitOffset?: [number, number];
   cameraZoomScale?: number;
+  /** Optional pre-evaluated frame produced off the main thread by KinetaWorkerPool. */
+  evaluated?: EvaluatedFrame;
+  /** Time spent evaluating this frame (ms), used for HUD breakdown. */
+  evalTimeMs?: number;
+  /** True when the supplied evaluated frame originated from a Web Worker. */
+  workerEvaluated?: boolean;
+  /** Disable dirty-flag layer caching (used for baseline benchmarking). */
+  disableLayerCache?: boolean;
 }
 
 export interface RenderStats {
@@ -46,9 +59,46 @@ export interface RenderStats {
   timeSec: number;
   contentHash: string;
   renderTimeMs: number;
+  evalTimeMs: number;
+  drawTimeMs: number;
   activeLayerCount: number;
   backendUsed: 'webgpu' | 'webgl2' | 'cpu';
+  gpuAccelerated: boolean;
+  workerEvaluated: boolean;
+  cacheHits: number;
+  cacheMisses: number;
+  cacheHitRate: number;
   evaluated: EvaluatedFrame;
+}
+
+interface LayerCacheEntry {
+  key: string;
+  canvas: HTMLCanvasElement;
+  ctx: CanvasRenderingContext2D;
+  width: number;
+  height: number;
+  lastUsedTick: number;
+}
+
+const MAX_LAYER_CACHE_ENTRIES = 24;
+const ACES_LUT_SIZE = 4096;
+const ACES_LUT_MAX_INPUT = 8.0;
+
+function fnv1aUpdate(h: number, str: string): number {
+  let hash = h >>> 0;
+  for (let i = 0; i < str.length; i++) {
+    hash ^= str.charCodeAt(i);
+    hash = Math.imul(hash, 0x01000193) >>> 0;
+  }
+  return hash >>> 0;
+}
+
+function hashNum(h: number, n: number): number {
+  const rounded = Math.round(n * 100);
+  let hash = h ^ (rounded & 0xffff);
+  hash = Math.imul(hash, 0x01000193) >>> 0;
+  hash ^= (rounded >>> 16) & 0xffff;
+  return Math.imul(hash, 0x01000193) >>> 0;
 }
 
 function drawRoundedRectPath(
@@ -96,6 +146,26 @@ export class KinetaRenderer {
   private webgpuPipeline: WebGPUMeshPipeline;
   private webglPipeline: WebGL2MeshPipeline;
 
+  // Phase 2: Pre-allocated zero-GC scratch buffers & lookup tables
+  private readonly projMat = new Float32Array(16);
+  private readonly viewMat = new Float32Array(16);
+  private readonly viewProjMat = new Float32Array(16);
+  private readonly reflProjMat = new Float32Array(16);
+  private readonly reflViewMat = new Float32Array(16);
+  private readonly reflViewProjMat = new Float32Array(16);
+  private readonly acesLut = new Float32Array(ACES_LUT_SIZE);
+  private godRaysImageData: ImageData | null = null;
+  private bloomScratchBytes = new Uint8ClampedArray(0);
+  private postProcessCaCopy = new Uint8ClampedArray(0);
+  private readonly svgPathCache = new Map<string, SvgPolyline[]>();
+  private readonly glyphWidthScratch: number[] = [];
+
+  // Phase 2: Dirty-flag per-layer offscreen cache
+  private readonly layerCache = new Map<string, LayerCacheEntry>();
+  private cacheTick = 0;
+  private totalCacheHits = 0;
+  private totalCacheMisses = 0;
+
   constructor(
     canvas: HTMLCanvasElement,
     options: { preserveDrawingBuffer?: boolean } = {}
@@ -141,6 +211,26 @@ export class KinetaRenderer {
     this.webglPipeline = new WebGL2MeshPipeline({
       preserveDrawingBuffer: options.preserveDrawingBuffer ?? false,
     });
+
+    // Precompute ACES Filmic tone-mapping LUT once (eliminates millions of divisions per 1080p frame)
+    for (let i = 0; i < ACES_LUT_SIZE; i++) {
+      const x = (i / (ACES_LUT_SIZE - 1)) * ACES_LUT_MAX_INPUT;
+      this.acesLut[i] = acesToneMapChannel(x);
+    }
+  }
+
+  public invalidateLayerCache(): void {
+    this.layerCache.clear();
+  }
+
+  public getCacheStats(): { hits: number; misses: number; hitRate: number; entries: number } {
+    const total = this.totalCacheHits + this.totalCacheMisses;
+    return {
+      hits: this.totalCacheHits,
+      misses: this.totalCacheMisses,
+      hitRate: total > 0 ? (this.totalCacheHits / total) * 100 : 0,
+      entries: this.layerCache.size,
+    };
   }
 
   public renderFrame(
@@ -149,13 +239,17 @@ export class KinetaRenderer {
     options: RenderOptions = {}
   ): RenderStats {
     const t0 = performance.now();
-    const evaluated = evaluateSceneFrame(project, frameIndex);
+    const evalT0 = t0;
+    const evaluated = options.evaluated ?? evaluateSceneFrame(project, frameIndex);
+    const evalTimeMs = options.evalTimeMs ?? performance.now() - evalT0;
+    const drawT0 = performance.now();
     const { width, height, fps } = evaluated;
     const renderPass: RenderPassMode = options.renderPass ?? 'beauty';
 
     if (this.targetCanvas.width !== width || this.targetCanvas.height !== height) {
       this.targetCanvas.width = width;
       this.targetCanvas.height = height;
+      this.layerCache.clear();
     }
 
     const camera = { ...evaluated.camera };
@@ -178,10 +272,9 @@ export class KinetaRenderer {
     }
 
     const aspect = width / Math.max(1, height);
-    const viewProj = mat4Multiply(
-      mat4Perspective(camera.fov, aspect, camera.near, camera.far),
-      mat4LookAt(camera.position, camera.target)
-    );
+    mat4PerspectiveInto(this.projMat, camera.fov, aspect, camera.near, camera.far);
+    mat4LookAtInto(this.viewMat, camera.position, camera.target);
+    const viewProj = mat4MultiplyInto(this.viewProjMat, this.projMat, this.viewMat);
 
     const ctx = this.ctx;
     ctx.save();
@@ -388,10 +481,16 @@ export class KinetaRenderer {
       targetCtx.restore();
     };
 
+    let frameCacheHits = 0;
+    let frameCacheMisses = 0;
+    const allowLayerCache = !options.disableLayerCache && renderPass === 'beauty';
+
     for (const evLayer of evaluated.layers) {
       const maskCfg = evLayer.layer.mask;
       const maskTarget = maskCfg ? layerById.get(maskCfg.targetLayerId) : undefined;
       if (maskCfg && maskTarget) {
+        frameCacheMisses += 1;
+        this.totalCacheMisses += 1;
         if (this.workCanvas.width !== width || this.workCanvas.height !== height) {
           this.workCanvas.width = width;
           this.workCanvas.height = height;
@@ -419,8 +518,38 @@ export class KinetaRenderer {
         this.workCtx.drawImage(this.maskCanvas, 0, 0);
         this.workCtx.restore();
         ctx.drawImage(this.workCanvas, 0, 0);
+      } else if (allowLayerCache && this.isLayerCacheable(evLayer)) {
+        const cacheKey = this.computeLayerCacheKey(
+          evLayer,
+          viewProj,
+          camera,
+          width,
+          height,
+          backendUsed,
+          renderPass,
+          frameIndex
+        );
+        const cached = this.layerCache.get(evLayer.id);
+        this.cacheTick += 1;
+        if (cached && cached.key === cacheKey && cached.width === width && cached.height === height) {
+          cached.lastUsedTick = this.cacheTick;
+          ctx.drawImage(cached.canvas, 0, 0);
+          frameCacheHits += 1;
+          this.totalCacheHits += 1;
+        } else {
+          const entry = this.acquireLayerCacheEntry(evLayer.id, width, height);
+          entry.ctx.clearRect(0, 0, width, height);
+          drawLayerOnto(entry.ctx, evLayer);
+          entry.key = cacheKey;
+          entry.lastUsedTick = this.cacheTick;
+          ctx.drawImage(entry.canvas, 0, 0);
+          frameCacheMisses += 1;
+          this.totalCacheMisses += 1;
+        }
       } else {
         drawLayerOnto(ctx, evLayer);
+        frameCacheMisses += 1;
+        this.totalCacheMisses += 1;
       }
     }
 
@@ -455,15 +584,149 @@ export class KinetaRenderer {
 
     ctx.restore();
 
+    const drawTimeMs = performance.now() - drawT0;
+    const totalCacheOps = frameCacheHits + frameCacheMisses;
+
     return {
       frameIndex: evaluated.frameIndex,
       timeSec: evaluated.timeSec,
       contentHash: evaluated.contentHash,
-      renderTimeMs: performance.now() - t0,
+      renderTimeMs: evalTimeMs + drawTimeMs,
+      evalTimeMs,
+      drawTimeMs,
       activeLayerCount: evaluated.layers.length,
       backendUsed,
+      gpuAccelerated: backendUsed === 'webgpu' || backendUsed === 'webgl2',
+      workerEvaluated: Boolean(options.workerEvaluated),
+      cacheHits: frameCacheHits,
+      cacheMisses: frameCacheMisses,
+      cacheHitRate: totalCacheOps > 0 ? (frameCacheHits / totalCacheOps) * 100 : 0,
       evaluated,
     };
+  }
+
+  private isLayerCacheable(evLayer: EvaluatedLayer): boolean {
+    if (evLayer.kind === 'particles' || evLayer.kind === 'volume') return false;
+    if (evLayer.kind === '2.5d') {
+      const glass = (evLayer.layer as Layer25D).glass;
+      // Frosted backdrop-blur glass depends on live pixels behind it
+      if (glass && glass.blur > 0) return false;
+    }
+    return true;
+  }
+
+  private computeLayerCacheKey(
+    evLayer: EvaluatedLayer,
+    viewProj: Mat4,
+    camera: EvaluatedCamera,
+    width: number,
+    height: number,
+    backendUsed: RenderStats['backendUsed'],
+    renderPass: RenderPassMode,
+    frameIndex: number
+  ): string {
+    let h = 0x811c9dc5;
+    h = fnv1aUpdate(h, evLayer.id);
+    h = fnv1aUpdate(h, evLayer.kind);
+    h = fnv1aUpdate(h, backendUsed);
+    h = fnv1aUpdate(h, renderPass);
+    h = hashNum(h, width);
+    h = hashNum(h, height);
+    h = hashNum(h, evLayer.opacity);
+    h = hashNum(h, evLayer.blur);
+    h = hashNum(h, this.computeDofBlur(camera, evLayer.cameraDistance));
+    h = hashNum(h, evLayer.position[0]);
+    h = hashNum(h, evLayer.position[1]);
+    h = hashNum(h, evLayer.position[2]);
+    h = hashNum(h, evLayer.rotation[0]);
+    h = hashNum(h, evLayer.rotation[1]);
+    h = hashNum(h, evLayer.rotation[2]);
+    h = hashNum(h, evLayer.scale[0]);
+    h = hashNum(h, evLayer.scale[1]);
+    h = hashNum(h, evLayer.scale[2]);
+    h = hashNum(h, evLayer.morphProgress ?? 0);
+    h = hashNum(h, evLayer.trimStart ?? 0);
+    h = hashNum(h, evLayer.trimEnd ?? 1);
+    h = hashNum(h, evLayer.trimOffset ?? 0);
+    h = hashNum(h, evLayer.chartProgress ?? 1);
+    h = hashNum(h, evLayer.codeRevealProgress ?? 1);
+    if (evLayer.layer.blendMode) h = fnv1aUpdate(h, evLayer.layer.blendMode);
+
+    // Camera matrix hash
+    for (let i = 0; i < 16; i += 1) {
+      h = hashNum(h, viewProj[i]);
+    }
+
+    // Time-varying sub-properties
+    if (evLayer.kind === '2.7d') {
+      h = hashNum(h, evLayer.localTimeSec);
+    } else if (evLayer.kind === '3d') {
+      const l3 = evLayer.layer as Layer3D;
+      const procTex = l3.material.proceduralTexture;
+      const animatedProcTex = typeof procTex === 'object' && procTex !== null && Boolean(procTex.speed);
+      const animatedMesh =
+        l3.meshType === 'cloth' ||
+        l3.meshType === 'instanced' ||
+        l3.material.shadingModel === 'water' ||
+        animatedProcTex ||
+        Boolean(l3.skinWeights?.length);
+      if (animatedMesh) {
+        h = hashNum(h, frameIndex);
+      }
+      h = fnv1aUpdate(h, l3.material.color ?? '');
+    } else if (evLayer.kind === '2d' && evLayer.glyphs) {
+      for (const g of evLayer.glyphs) {
+        h = hashNum(h, g.opacity);
+        h = hashNum(h, g.offsetY);
+      }
+    }
+
+    return h.toString(16);
+  }
+
+  private acquireLayerCacheEntry(layerId: string, width: number, height: number): LayerCacheEntry {
+    const existing = this.layerCache.get(layerId);
+    if (existing) {
+      if (existing.width !== width || existing.height !== height) {
+        existing.canvas.width = width;
+        existing.canvas.height = height;
+        existing.width = width;
+        existing.height = height;
+      }
+      return existing;
+    }
+
+    if (this.layerCache.size >= MAX_LAYER_CACHE_ENTRIES) {
+      let oldestId = '';
+      let oldestTick = Infinity;
+      for (const [id, entry] of this.layerCache.entries()) {
+        if (entry.lastUsedTick < oldestTick) {
+          oldestTick = entry.lastUsedTick;
+          oldestId = id;
+        }
+      }
+      if (oldestId) {
+        this.layerCache.delete(oldestId);
+      }
+    }
+
+    const canvas = document.createElement('canvas');
+    canvas.width = width;
+    canvas.height = height;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) {
+      throw new Error('KINETA: Unable to allocate layer cache canvas.');
+    }
+    const created: LayerCacheEntry = {
+      key: '',
+      canvas,
+      ctx,
+      width,
+      height,
+      lastUsedTick: this.cacheTick,
+    };
+    this.layerCache.set(layerId, created);
+    return created;
   }
 
   private renderPlanarReflections(
@@ -493,10 +756,15 @@ export class KinetaRenderer {
       position: [camera.position[0], 2 * planeY - camera.position[1], camera.position[2]],
       target: [camera.target[0], 2 * planeY - camera.target[1], camera.target[2]],
     };
-    const rViewProj = mat4Multiply(
-      mat4Perspective(reflectedCam.fov, width / Math.max(1, height), reflectedCam.near, reflectedCam.far),
-      mat4LookAt(reflectedCam.position, reflectedCam.target)
+    mat4PerspectiveInto(
+      this.reflProjMat,
+      reflectedCam.fov,
+      width / Math.max(1, height),
+      reflectedCam.near,
+      reflectedCam.far
     );
+    mat4LookAtInto(this.reflViewMat, reflectedCam.position, reflectedCam.target);
+    const rViewProj = mat4MultiplyInto(this.reflViewProjMat, this.reflProjMat, this.reflViewMat);
 
     for (const evLayer of evaluated.layers) {
       if (evLayer.kind === '3d') {
@@ -643,7 +911,10 @@ export class KinetaRenderer {
     bCtx.drawImage(this.targetCanvas, 0, 0, bw, bh);
     const srcImg = bCtx.getImageData(0, 0, bw, bh);
     const src = srcImg.data;
-    const outImg = bCtx.createImageData(bw, bh);
+    if (!this.godRaysImageData || this.godRaysImageData.width !== bw || this.godRaysImageData.height !== bh) {
+      this.godRaysImageData = bCtx.createImageData(bw, bh);
+    }
+    const outImg = this.godRaysImageData;
     const out = outImg.data;
 
     const sunX = (sx / width) * bw;
@@ -719,12 +990,21 @@ export class KinetaRenderer {
     if (needsPixelPass) {
       const img = ctx.getImageData(0, 0, width, height);
       const data = img.data;
-      const copy = ca > 0.001 ? new Uint8ClampedArray(data) : null;
+      let copy: Uint8ClampedArray | null = null;
+      if (ca > 0.001) {
+        if (this.postProcessCaCopy.length < data.length) {
+          this.postProcessCaCopy = new Uint8ClampedArray(data.length);
+        }
+        this.postProcessCaCopy.set(data);
+        copy = this.postProcessCaCopy;
+      }
       const caPx = Math.round(ca * 8);
       const rng = mulberry32((frameIndex * 7919 + 1337) >>> 0);
       const sh = grade?.shadowsRgb ?? [1, 1, 1];
       const mid = grade?.midtonesRgb ?? [1, 1, 1];
       const hi = grade?.highlightsRgb ?? [1, 1, 1];
+      const lutScale = (ACES_LUT_SIZE - 1) / ACES_LUT_MAX_INPUT;
+      const acesLut = this.acesLut;
 
       for (let y = 0; y < height; y++) {
         const ny = (y / height) * 2 - 1;
@@ -746,9 +1026,12 @@ export class KinetaRenderer {
           b *= exposure;
 
           if (tone === 'aces') {
-            r = acesToneMapChannel(r);
-            g = acesToneMapChannel(g);
-            b = acesToneMapChannel(b);
+            const ri = Math.max(0, Math.min(ACES_LUT_SIZE - 1, (r * lutScale) | 0));
+            const gi = Math.max(0, Math.min(ACES_LUT_SIZE - 1, (g * lutScale) | 0));
+            const bi = Math.max(0, Math.min(ACES_LUT_SIZE - 1, (b * lutScale) | 0));
+            r = acesLut[ri];
+            g = acesLut[gi];
+            b = acesLut[bi];
           } else if (tone === 'reinhard') {
             r = r / (1 + r);
             g = g / (1 + g);
@@ -883,7 +1166,10 @@ export class KinetaRenderer {
       }
     }
 
-    const tmp = new Uint8ClampedArray(data.length);
+    if (this.bloomScratchBytes.length < data.length) {
+      this.bloomScratchBytes = new Uint8ClampedArray(data.length);
+    }
+    const tmp = this.bloomScratchBytes;
     const rad = 3;
     const span = rad * 2 + 1;
     for (let y = 0; y < bh; y++) {
@@ -1339,9 +1625,17 @@ export class KinetaRenderer {
     if (layer.vector) {
       const v = layer.vector;
       if (v.shape === 'svgPath' && v.svgPath) {
-        let polys = parseSvgPathToPolylines(v.svgPath);
+        let polys = this.svgPathCache.get(v.svgPath);
+        if (!polys) {
+          polys = parseSvgPathToPolylines(v.svgPath);
+          this.svgPathCache.set(v.svgPath, polys);
+        }
         if (v.morphToSvgPath) {
-          const toPolys = parseSvgPathToPolylines(v.morphToSvgPath);
+          let toPolys = this.svgPathCache.get(v.morphToSvgPath);
+          if (!toPolys) {
+            toPolys = parseSvgPathToPolylines(v.morphToSvgPath);
+            this.svgPathCache.set(v.morphToSvgPath, toPolys);
+          }
           polys = morphSvgPolylines(polys, toPolys, evLayer.morphProgress ?? v.morphProgress ?? 0);
         }
         const trimmed = trimSvgPolylines(
@@ -1525,8 +1819,14 @@ export class KinetaRenderer {
         { text: t.content, index: 0, progress: 1, opacity: 1, offsetY: 0 },
       ];
 
-      const widths = glyphs.map((g) => ctx.measureText(g.text).width + g.text.length * spacing);
-      const totalWidth = widths.reduce((sum, w) => sum + w, 0);
+      this.glyphWidthScratch.length = glyphs.length;
+      let totalWidth = 0;
+      for (let i = 0; i < glyphs.length; i++) {
+        const w = ctx.measureText(glyphs[i].text).width + glyphs[i].text.length * spacing;
+        this.glyphWidthScratch[i] = w;
+        totalWidth += w;
+      }
+      const widths = this.glyphWidthScratch;
 
       let cursorX =
         t.align === 'left'
@@ -1702,6 +2002,9 @@ export class KinetaRenderer {
   }
 
   public dispose(): void {
+    this.layerCache.clear();
+    this.svgPathCache.clear();
+    this.godRaysImageData = null;
     this.webgpuPipeline.dispose();
     this.webglPipeline.dispose();
   }

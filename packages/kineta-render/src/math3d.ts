@@ -126,6 +126,89 @@ export function mat4LookAt(eye: Vec3, target: Vec3, up: Vec3 = [0, 1, 0]): Mat4 
   return m;
 }
 
+/** Zero-allocation in-place 4x4 matrix multiplication (`out = a * b`). */
+export function mat4MultiplyInto(out: Mat4, a: Mat4, b: Mat4): Mat4 {
+  for (let col = 0; col < 4; col++) {
+    const bc0 = b[col * 4 + 0];
+    const bc1 = b[col * 4 + 1];
+    const bc2 = b[col * 4 + 2];
+    const bc3 = b[col * 4 + 3];
+    out[col * 4 + 0] = a[0] * bc0 + a[4] * bc1 + a[8] * bc2 + a[12] * bc3;
+    out[col * 4 + 1] = a[1] * bc0 + a[5] * bc1 + a[9] * bc2 + a[13] * bc3;
+    out[col * 4 + 2] = a[2] * bc0 + a[6] * bc1 + a[10] * bc2 + a[14] * bc3;
+    out[col * 4 + 3] = a[3] * bc0 + a[7] * bc1 + a[11] * bc2 + a[15] * bc3;
+  }
+  return out;
+}
+
+/** Zero-allocation in-place perspective matrix builder. */
+export function mat4PerspectiveInto(
+  out: Mat4,
+  fovDeg: number,
+  aspect: number,
+  near: number,
+  far: number
+): Mat4 {
+  const f = 1 / Math.tan((fovDeg * Math.PI) / 360);
+  const nf = 1 / (near - far);
+  out.fill(0);
+  out[0] = f / Math.max(0.01, aspect);
+  out[5] = f;
+  out[10] = (far + near) * nf;
+  out[11] = -1;
+  out[14] = 2 * far * near * nf;
+  return out;
+}
+
+/** Zero-allocation in-place lookAt matrix builder. */
+export function mat4LookAtInto(
+  out: Mat4,
+  eye: Vec3,
+  target: Vec3,
+  up: Vec3 = [0, 1, 0]
+): Mat4 {
+  let zx = eye[0] - target[0];
+  let zy = eye[1] - target[1];
+  let zz = eye[2] - target[2];
+  const zLen = Math.hypot(zx, zy, zz) || 1;
+  zx /= zLen;
+  zy /= zLen;
+  zz /= zLen;
+
+  let xx = up[1] * zz - up[2] * zy;
+  let xy = up[2] * zx - up[0] * zz;
+  let xz = up[0] * zy - up[1] * zx;
+  const xLen = Math.hypot(xx, xy, xz) || 1;
+  xx /= xLen;
+  xy /= xLen;
+  xz /= xLen;
+
+  const yx = zy * xz - zz * xy;
+  const yy = zz * xx - zx * xz;
+  const yz = zx * xy - zy * xx;
+
+  out[0] = xx;
+  out[1] = yx;
+  out[2] = zx;
+  out[3] = 0;
+
+  out[4] = xy;
+  out[5] = yy;
+  out[6] = zy;
+  out[7] = 0;
+
+  out[8] = xz;
+  out[9] = yz;
+  out[10] = zz;
+  out[11] = 0;
+
+  out[12] = -(xx * eye[0] + xy * eye[1] + xz * eye[2]);
+  out[13] = -(yx * eye[0] + yy * eye[1] + yz * eye[2]);
+  out[14] = -(zx * eye[0] + zy * eye[1] + zz * eye[2]);
+  out[15] = 1;
+  return out;
+}
+
 export function mat4FromTRS(pos: Vec3, rotDeg: Vec3, scale: Vec3): Mat4 {
   const rx = (rotDeg[0] * Math.PI) / 180;
   const ry = (rotDeg[1] * Math.PI) / 180;
