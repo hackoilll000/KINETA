@@ -1,4 +1,4 @@
-import type { Mesh3DType, Vec3 } from '@kineta/schema';
+import type { HeightNoiseConfig, Layer3D, Mesh3DType, Vec3 } from '@kineta/schema';
 
 export type Mat4 = Float32Array;
 
@@ -7,6 +7,7 @@ export interface MeshGeometry {
   normals: Float32Array;
   indices: Uint16Array;
   wireEdges: Uint16Array;
+  colors?: Float32Array;
 }
 
 export function vec3Sub(a: Vec3, b: Vec3): Vec3 {
@@ -93,6 +94,10 @@ export function mat4LookAt(eye: Vec3, target: Vec3, up: Vec3 = [0, 1, 0]): Mat4 
   return m;
 }
 
+/**
+ * Column-major TRS transform matrix matching evaluator.ts & Rust schema.rs:
+ * M = T * Rz * Ry * Rx * S (scale -> rotateX -> rotateY -> rotateZ -> translate).
+ */
 export function mat4FromTRS(pos: Vec3, rotDeg: Vec3, scale: Vec3): Mat4 {
   const rx = (rotDeg[0] * Math.PI) / 180;
   const ry = (rotDeg[1] * Math.PI) / 180;
@@ -102,21 +107,20 @@ export function mat4FromTRS(pos: Vec3, rotDeg: Vec3, scale: Vec3): Mat4 {
   const cy = Math.cos(ry), sy = Math.sin(ry);
   const cz = Math.cos(rz), sz = Math.sin(rz);
 
-  // ZYX intrinsic Euler rotation matrix * scale
   const m = new Float32Array(16);
   m[0] = cy * cz * scale[0];
-  m[1] = (cz * sx * sy + cx * sz) * scale[0];
-  m[2] = (-cx * cz * sy + sx * sz) * scale[0];
+  m[1] = cy * sz * scale[0];
+  m[2] = -sy * scale[0];
   m[3] = 0;
 
-  m[4] = -cy * sz * scale[1];
-  m[5] = (cx * cz - sx * sy * sz) * scale[1];
-  m[6] = (cz * sx + cx * sy * sz) * scale[1];
+  m[4] = (sy * sx * cz - cx * sz) * scale[1];
+  m[5] = (sy * sx * sz + cx * cz) * scale[1];
+  m[6] = cy * sx * scale[1];
   m[7] = 0;
 
-  m[8] = sy * scale[2];
-  m[9] = -cy * sx * scale[2];
-  m[10] = cx * cy * scale[2];
+  m[8] = (sy * cx * cz + sx * sz) * scale[2];
+  m[9] = (sy * cx * sz - sx * cz) * scale[2];
+  m[10] = cy * cx * scale[2];
   m[11] = 0;
 
   m[12] = pos[0];
@@ -124,6 +128,48 @@ export function mat4FromTRS(pos: Vec3, rotDeg: Vec3, scale: Vec3): Mat4 {
   m[14] = pos[2];
   m[15] = 1;
   return m;
+}
+
+export function transformPointMat4(m: Float32Array, p: Vec3): Vec3 {
+  return [
+    m[0] * p[0] + m[4] * p[1] + m[8] * p[2] + m[12],
+    m[1] * p[0] + m[5] * p[1] + m[9] * p[2] + m[13],
+    m[2] * p[0] + m[6] * p[1] + m[10] * p[2] + m[14],
+  ];
+}
+
+export function transformNormalMat4(m: Float32Array, n: Vec3): Vec3 {
+  // Cofactor of upper 3x3 handles non-uniform scale accurately
+  const a00 = m[0], a01 = m[4], a02 = m[8];
+  const a10 = m[1], a11 = m[5], a12 = m[9];
+  const a20 = m[2], a21 = m[6], a22 = m[10];
+
+  const c00 = a11 * a22 - a12 * a21;
+  const c01 = -(a10 * a22 - a12 * a20);
+  const c02 = a10 * a21 - a11 * a20;
+
+  const c10 = -(a01 * a22 - a02 * a21);
+  const c11 = a00 * a22 - a02 * a20;
+  const c12 = -(a00 * a21 - a01 * a20);
+
+  const c20 = a01 * a12 - a02 * a11;
+  const c21 = -(a00 * a12 - a02 * a10);
+  const c22 = a00 * a11 - a01 * a10;
+
+  const det = a00 * c00 + a01 * c01 + a02 * c02;
+  if (Math.abs(det) < 1e-8) {
+    return vec3Normalize([
+      a00 * n[0] + a01 * n[1] + a02 * n[2],
+      a10 * n[0] + a11 * n[1] + a12 * n[2],
+      a20 * n[0] + a21 * n[1] + a22 * n[2],
+    ]);
+  }
+  const s = det < 0 ? -1 : 1;
+  return vec3Normalize([
+    (c00 * n[0] + c01 * n[1] + c02 * n[2]) * s,
+    (c10 * n[0] + c11 * n[1] + c12 * n[2]) * s,
+    (c20 * n[0] + c21 * n[1] + c22 * n[2]) * s,
+  ]);
 }
 
 export interface ProjectedPoint {
@@ -163,23 +209,41 @@ export function projectWorldPoint(
   };
 }
 
+function parseColorRgb01(hex: string | undefined): [number, number, number] {
+  const clean = (hex ?? '#E2E4E9').replace('#', '');
+  if (clean.length >= 6) {
+    const r = parseInt(clean.slice(0, 2), 16) / 255;
+    const g = parseInt(clean.slice(2, 4), 16) / 255;
+    const b = parseInt(clean.slice(4, 6), 16) / 255;
+    if (Number.isFinite(r) && Number.isFinite(g) && Number.isFinite(b)) {
+      return [r, g, b];
+    }
+  }
+  return [0.89, 0.89, 0.91];
+}
+
 function finalizeFlatMesh(
   verts: number[],
-  tris: number[]
+  tris: number[],
+  srcColors?: string[]
 ): MeshGeometry {
   const posList: number[] = [];
   const normList: number[] = [];
   const idxList: number[] = [];
   const wireList: number[] = [];
+  const colorList: number[] | undefined = srcColors && srcColors.length > 0 ? [] : undefined;
 
   for (let i = 0; i < tris.length; i += 3) {
-    const i0 = tris[i] * 3;
-    const i1 = tris[i + 1] * 3;
-    const i2 = tris[i + 2] * 3;
+    const v0 = tris[i];
+    const v1 = tris[i + 1];
+    const v2 = tris[i + 2];
+    const i0 = v0 * 3;
+    const i1 = v1 * 3;
+    const i2 = v2 * 3;
 
-    const p0: Vec3 = [verts[i0], verts[i0 + 1], verts[i0 + 2]];
-    const p1: Vec3 = [verts[i1], verts[i1 + 1], verts[i1 + 2]];
-    const p2: Vec3 = [verts[i2], verts[i2 + 1], verts[i2 + 2]];
+    const p0: Vec3 = [verts[i0] ?? 0, verts[i0 + 1] ?? 0, verts[i0 + 2] ?? 0];
+    const p1: Vec3 = [verts[i1] ?? 0, verts[i1 + 1] ?? 0, verts[i1 + 2] ?? 0];
+    const p2: Vec3 = [verts[i2] ?? 0, verts[i2 + 1] ?? 0, verts[i2 + 2] ?? 0];
 
     const n = vec3Normalize(vec3Cross(vec3Sub(p1, p0), vec3Sub(p2, p0)));
     const baseIdx = posList.length / 3;
@@ -188,6 +252,13 @@ function finalizeFlatMesh(
     normList.push(...n, ...n, ...n);
     idxList.push(baseIdx, baseIdx + 1, baseIdx + 2);
     wireList.push(baseIdx, baseIdx + 1, baseIdx + 1, baseIdx + 2, baseIdx + 2, baseIdx);
+
+    if (colorList && srcColors) {
+      const c0 = parseColorRgb01(srcColors[v0]);
+      const c1 = parseColorRgb01(srcColors[v1]);
+      const c2 = parseColorRgb01(srcColors[v2]);
+      colorList.push(...c0, ...c1, ...c2);
+    }
   }
 
   return {
@@ -195,6 +266,7 @@ function finalizeFlatMesh(
     normals: new Float32Array(normList),
     indices: new Uint16Array(idxList),
     wireEdges: new Uint16Array(wireList),
+    colors: colorList ? new Float32Array(colorList) : undefined,
   };
 }
 
@@ -301,6 +373,68 @@ function buildTorus(radius: number, radialSegs = 28, tubularSegs = 14): MeshGeom
   };
 }
 
+function buildTorusKnot(
+  radius: number,
+  tubularSegs = 96,
+  radialSegs = 14,
+  p = 2,
+  q = 3
+): MeshGeometry {
+  const scale = radius * 0.42;
+  const tube = Math.max(4, radius * 0.16);
+  const pos: number[] = [];
+  const norm: number[] = [];
+  const idx: number[] = [];
+  const wire: number[] = [];
+
+  const curvePoint = (u: number): Vec3 => {
+    const cu = Math.cos(u * p);
+    const su = Math.sin(u * p);
+    const r = 2 + Math.cos(u * q);
+    return [scale * r * cu, scale * r * su, scale * 1.15 * Math.sin(u * q)];
+  };
+
+  for (let i = 0; i <= tubularSegs; i++) {
+    const u = (i / tubularSegs) * Math.PI * 2;
+    const c = curvePoint(u);
+    const cNext = curvePoint(u + 0.005);
+    const T = vec3Normalize(vec3Sub(cNext, c));
+    const refUp: Vec3 = Math.abs(T[2]) < 0.9 ? [0, 0, 1] : [0, 1, 0];
+    const B = vec3Normalize(vec3Cross(T, refUp));
+    const N = vec3Cross(B, T);
+
+    for (let j = 0; j <= radialSegs; j++) {
+      const v = (j / radialSegs) * Math.PI * 2;
+      const cv = Math.cos(v);
+      const sv = Math.sin(v);
+      const nx = N[0] * cv + B[0] * sv;
+      const ny = N[1] * cv + B[1] * sv;
+      const nz = N[2] * cv + B[2] * sv;
+      pos.push(c[0] + tube * nx, c[1] + tube * ny, c[2] + tube * nz);
+      norm.push(nx, ny, nz);
+    }
+  }
+
+  const stride = radialSegs + 1;
+  for (let i = 0; i < tubularSegs; i++) {
+    for (let j = 0; j < radialSegs; j++) {
+      const a = i * stride + j;
+      const b = (i + 1) * stride + j;
+      const c = (i + 1) * stride + (j + 1);
+      const d = i * stride + (j + 1);
+      idx.push(a, b, d, b, c, d);
+      if (j % 4 === 0) wire.push(a, b);
+    }
+  }
+
+  return {
+    positions: new Float32Array(pos),
+    normals: new Float32Array(norm),
+    indices: new Uint16Array(idx),
+    wireEdges: new Uint16Array(wire),
+  };
+}
+
 function buildSphere(radius: number, rings = 14, sectors = 22): MeshGeometry {
   const pos: number[] = [];
   const norm: number[] = [];
@@ -344,6 +478,235 @@ function buildSphere(radius: number, rings = 14, sectors = 22): MeshGeometry {
   };
 }
 
+function buildCylinder(
+  radiusTop: number,
+  radiusBottom: number,
+  height: number,
+  radialSegs = 24
+): MeshGeometry {
+  const segs = Math.max(6, Math.min(64, Math.round(radialSegs)));
+  const halfH = height * 0.5;
+  const pos: number[] = [];
+  const norm: number[] = [];
+  const idx: number[] = [];
+  const wire: number[] = [];
+
+  const slope = height > 1e-4 ? (radiusBottom - radiusTop) / height : 0;
+
+  // Side wall
+  const sideStart = 0;
+  for (let yStep = 0; yStep <= 1; yStep++) {
+    const y = yStep === 0 ? halfH : -halfH;
+    const r = yStep === 0 ? radiusTop : radiusBottom;
+    for (let i = 0; i <= segs; i++) {
+      const theta = (i / segs) * Math.PI * 2;
+      const ct = Math.cos(theta);
+      const st = Math.sin(theta);
+      pos.push(ct * r, y, st * r);
+      const n = vec3Normalize([ct, slope, st]);
+      norm.push(n[0], n[1], n[2]);
+    }
+  }
+
+  const stride = segs + 1;
+  for (let i = 0; i < segs; i++) {
+    const topA = sideStart + i;
+    const topB = sideStart + i + 1;
+    const botA = sideStart + stride + i;
+    const botB = sideStart + stride + i + 1;
+    idx.push(topA, topB, botA, topB, botB, botA);
+    wire.push(topA, botA, topA, topB, botA, botB);
+  }
+
+  // Top cap (+Y normal)
+  if (radiusTop > 0.001) {
+    const centerIdx = pos.length / 3;
+    pos.push(0, halfH, 0);
+    norm.push(0, 1, 0);
+    const ringStart = pos.length / 3;
+    for (let i = 0; i <= segs; i++) {
+      const theta = (i / segs) * Math.PI * 2;
+      pos.push(Math.cos(theta) * radiusTop, halfH, Math.sin(theta) * radiusTop);
+      norm.push(0, 1, 0);
+    }
+    for (let i = 0; i < segs; i++) {
+      idx.push(centerIdx, ringStart + i + 1, ringStart + i);
+    }
+  }
+
+  // Bottom cap (-Y normal)
+  if (radiusBottom > 0.001) {
+    const centerIdx = pos.length / 3;
+    pos.push(0, -halfH, 0);
+    norm.push(0, -1, 0);
+    const ringStart = pos.length / 3;
+    for (let i = 0; i <= segs; i++) {
+      const theta = (i / segs) * Math.PI * 2;
+      pos.push(Math.cos(theta) * radiusBottom, -halfH, Math.sin(theta) * radiusBottom);
+      norm.push(0, -1, 0);
+    }
+    for (let i = 0; i < segs; i++) {
+      idx.push(centerIdx, ringStart + i, ringStart + i + 1);
+    }
+  }
+
+  return {
+    positions: new Float32Array(pos),
+    normals: new Float32Array(norm),
+    indices: new Uint16Array(idx),
+    wireEdges: new Uint16Array(wire),
+  };
+}
+
+function buildCapsule(radius: number, height: number, radialSegs = 20): MeshGeometry {
+  const segs = Math.max(8, Math.min(48, Math.round(radialSegs)));
+  const hemiRings = 6;
+  const totalRings = hemiRings * 2 + 1;
+  const cylHalf = Math.max(0, height * 0.5 - radius);
+  const pos: number[] = [];
+  const norm: number[] = [];
+  const idx: number[] = [];
+  const wire: number[] = [];
+
+  for (let r = 0; r <= totalRings; r++) {
+    let phi: number;
+    let yOffset: number;
+    if (r <= hemiRings) {
+      phi = (r / hemiRings) * (Math.PI * 0.5);
+      yOffset = cylHalf;
+    } else {
+      phi = Math.PI * 0.5 + ((r - (hemiRings + 1)) / hemiRings) * (Math.PI * 0.5);
+      yOffset = -cylHalf;
+    }
+    const sp = Math.sin(phi);
+    const cp = Math.cos(phi);
+    for (let s = 0; s <= segs; s++) {
+      const theta = (s / segs) * Math.PI * 2;
+      const nx = Math.cos(theta) * sp;
+      const ny = cp;
+      const nz = Math.sin(theta) * sp;
+      pos.push(nx * radius, yOffset + ny * radius, nz * radius);
+      norm.push(nx, ny, nz);
+    }
+  }
+
+  const stride = segs + 1;
+  for (let r = 0; r < totalRings; r++) {
+    for (let s = 0; s < segs; s++) {
+      const a = r * stride + s;
+      const b = (r + 1) * stride + s;
+      const c = (r + 1) * stride + s + 1;
+      const d = r * stride + s + 1;
+      idx.push(a, b, d, b, c, d);
+      if (r % 2 === 0) wire.push(a, d);
+    }
+  }
+
+  return {
+    positions: new Float32Array(pos),
+    normals: new Float32Array(norm),
+    indices: new Uint16Array(idx),
+    wireEdges: new Uint16Array(wire),
+  };
+}
+
+function hash2i(ix: number, iz: number, seed: number): number {
+  let h = (Math.imul(ix, 374761393) + Math.imul(iz, 668265263) + Math.imul(seed, 1442695041)) | 0;
+  h = Math.imul(h ^ (h >>> 13), 1274126177);
+  h = h ^ (h >>> 16);
+  return ((h >>> 0) % 100000) / 100000;
+}
+
+export function samplePlaneHeight(x: number, z: number, noise?: HeightNoiseConfig): number {
+  if (!noise || noise.amplitude === 0) return 0;
+  const freq = Math.max(0.0001, noise.frequency);
+  const sx = x * freq;
+  const sz = z * freq;
+  const ix = Math.floor(sx);
+  const iz = Math.floor(sz);
+  const fx = sx - ix;
+  const fz = sz - iz;
+  const ux = fx * fx * (3 - 2 * fx);
+  const uz = fz * fz * (3 - 2 * fz);
+
+  const n00 = hash2i(ix, iz, noise.seed);
+  const n10 = hash2i(ix + 1, iz, noise.seed);
+  const n01 = hash2i(ix, iz + 1, noise.seed);
+  const n11 = hash2i(ix + 1, iz + 1, noise.seed);
+  const nx0 = n00 + (n10 - n00) * ux;
+  const nx1 = n01 + (n11 - n01) * ux;
+  return (nx0 + (nx1 - nx0) * uz - 0.5) * 2 * noise.amplitude;
+}
+
+function buildPlane(
+  width: number,
+  depth: number,
+  subXRaw = 16,
+  subZRaw = 16,
+  heightNoise?: HeightNoiseConfig
+): MeshGeometry {
+  const subX = Math.max(1, Math.min(96, Math.round(subXRaw)));
+  const subZ = Math.max(1, Math.min(96, Math.round(subZRaw)));
+  const pos: number[] = [];
+  const norm: number[] = [];
+  const idx: number[] = [];
+  const wire: number[] = [];
+
+  const epsX = Math.max(1, width / subX) * 0.5;
+  const epsZ = Math.max(1, depth / subZ) * 0.5;
+
+  for (let iz = 0; iz <= subZ; iz++) {
+    const z = (iz / subZ - 0.5) * depth;
+    for (let ix = 0; ix <= subX; ix++) {
+      const x = (ix / subX - 0.5) * width;
+      const y = samplePlaneHeight(x, z, heightNoise);
+      pos.push(x, y, z);
+
+      if (heightNoise && heightNoise.amplitude !== 0) {
+        const hL = samplePlaneHeight(x - epsX, z, heightNoise);
+        const hR = samplePlaneHeight(x + epsX, z, heightNoise);
+        const hD = samplePlaneHeight(x, z - epsZ, heightNoise);
+        const hU = samplePlaneHeight(x, z + epsZ, heightNoise);
+        const n = vec3Normalize([hL - hR, 2 * epsX, hD - hU]);
+        norm.push(n[0], n[1], n[2]);
+      } else {
+        norm.push(0, 1, 0);
+      }
+    }
+  }
+
+  const stride = subX + 1;
+  for (let iz = 0; iz < subZ; iz++) {
+    for (let ix = 0; ix < subX; ix++) {
+      const a = iz * stride + ix;
+      const b = a + 1;
+      const c = (iz + 1) * stride + ix;
+      const d = c + 1;
+      idx.push(a, c, b, b, c, d);
+      wire.push(a, b, a, c);
+    }
+  }
+
+  return {
+    positions: new Float32Array(pos),
+    normals: new Float32Array(norm),
+    indices: new Uint16Array(idx),
+    wireEdges: new Uint16Array(wire),
+  };
+}
+
+function buildCustomMesh(
+  vertices: Vec3[],
+  indices: number[],
+  vertexColors?: string[]
+): MeshGeometry {
+  const flatVerts: number[] = [];
+  for (const v of vertices) {
+    flatVerts.push(v[0], v[1], v[2]);
+  }
+  return finalizeFlatMesh(flatVerts, indices, vertexColors);
+}
+
 const meshCache = new Map<string, MeshGeometry>();
 
 export function getProceduralMesh(
@@ -365,11 +728,25 @@ export function getProceduralMesh(
       geom = buildCube(radius);
       break;
     case 'torus':
-    case 'torusKnot':
       geom = buildTorus(radius, Math.max(16, segments || 28), 12);
+      break;
+    case 'torusKnot':
+      geom = buildTorusKnot(radius, Math.max(64, segments * 3), 12, 2, 3);
       break;
     case 'sphere':
       geom = buildSphere(radius);
+      break;
+    case 'cylinder':
+      geom = buildCylinder(radius, radius, radius * 2, segments);
+      break;
+    case 'cone':
+      geom = buildCylinder(0, radius, radius * 2, segments);
+      break;
+    case 'capsule':
+      geom = buildCapsule(radius, radius * 2.5, segments);
+      break;
+    case 'plane':
+      geom = buildPlane(radius * 4, radius * 4, 16, 16);
       break;
     case 'icosahedron':
     case 'gltf':
@@ -381,3 +758,66 @@ export function getProceduralMesh(
   meshCache.set(key, geom);
   return geom;
 }
+
+export function getLayerMesh(layer: Layer3D): MeshGeometry {
+  const radius = layer.radius ?? 120;
+  const segments = layer.radialSegments ?? layer.segments ?? 24;
+
+  switch (layer.meshType) {
+    case 'cylinder': {
+      const rTop = layer.radiusTop ?? radius;
+      const rBot = layer.radiusBottom ?? radius;
+      const h = layer.height ?? radius * 2;
+      const key = `cyl:${rTop}:${rBot}:${h}:${segments}`;
+      const cached = meshCache.get(key);
+      if (cached) return cached;
+      const g = buildCylinder(rTop, rBot, h, segments);
+      meshCache.set(key, g);
+      return g;
+    }
+    case 'cone': {
+      const rBot = layer.radiusBottom ?? radius;
+      const h = layer.height ?? radius * 2;
+      const key = `cone:${rBot}:${h}:${segments}`;
+      const cached = meshCache.get(key);
+      if (cached) return cached;
+      const g = buildCylinder(0, rBot, h, segments);
+      meshCache.set(key, g);
+      return g;
+    }
+    case 'capsule': {
+      const h = layer.height ?? radius * 2.5;
+      const key = `cap:${radius}:${h}:${segments}`;
+      const cached = meshCache.get(key);
+      if (cached) return cached;
+      const g = buildCapsule(radius, h, segments);
+      meshCache.set(key, g);
+      return g;
+    }
+    case 'plane': {
+      const w = layer.width ?? radius * 4;
+      const d = layer.depth ?? w;
+      const sx = layer.subdivisionsX ?? 16;
+      const sz = layer.subdivisionsZ ?? 16;
+      const n = layer.heightNoise;
+      const key = `plane:${w}:${d}:${sx}:${sz}:${n ? `${n.amplitude}:${n.frequency}:${n.seed}` : 'flat'}`;
+      const cached = meshCache.get(key);
+      if (cached) return cached;
+      const g = buildPlane(w, d, sx, sz, n);
+      meshCache.set(key, g);
+      return g;
+    }
+    case 'customMesh': {
+      const verts = layer.vertices ?? [
+        [-60, -60, 0],
+        [60, -60, 0],
+        [0, 80, 0],
+      ];
+      const idxs = layer.indices ?? [0, 1, 2];
+      return buildCustomMesh(verts, idxs, layer.vertexColors);
+    }
+    default:
+      return getProceduralMesh(layer.meshType, radius, segments);
+  }
+}
+

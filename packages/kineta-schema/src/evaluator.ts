@@ -4,6 +4,7 @@ import type {
   CameraRig,
   EvaluatedCamera,
   EvaluatedCaptionState,
+  EvaluatedEnvironment,
   EvaluatedFrame,
   EvaluatedGlyphState,
   EvaluatedLayer,
@@ -16,6 +17,92 @@ import type {
   Vec3,
   WordTimelineItem,
 } from './types';
+
+function mat4LocalFromTRS(pos: Vec3, rotDeg: Vec3, scale: Vec3): number[] {
+  const rx = (rotDeg[0] * Math.PI) / 180;
+  const ry = (rotDeg[1] * Math.PI) / 180;
+  const rz = (rotDeg[2] * Math.PI) / 180;
+
+  const cx = Math.cos(rx), sx = Math.sin(rx);
+  const cy = Math.cos(ry), sy = Math.sin(ry);
+  const cz = Math.cos(rz), sz = Math.sin(rz);
+
+  // Scale -> X -> Y -> Z -> Translate (matches T * Rz * Ry * Rx * S in column-major order)
+  return [
+    cy * cz * scale[0],
+    cy * sz * scale[0],
+    -sy * scale[0],
+    0,
+    (cz * sx * sy - cx * sz) * scale[1],
+    (sz * sx * sy + cx * cz) * scale[1],
+    cy * sx * scale[1],
+    0,
+    (cz * cx * sy + sx * sz) * scale[2],
+    (sz * cx * sy - sx * cz) * scale[2],
+    cx * cy * scale[2],
+    0,
+    pos[0],
+    pos[1],
+    pos[2],
+    1,
+  ];
+}
+
+function mat4Mul(a: number[], b: number[]): number[] {
+  const out = new Array<number>(16).fill(0);
+  for (let col = 0; col < 4; col++) {
+    for (let row = 0; row < 4; row++) {
+      out[col * 4 + row] =
+        a[0 * 4 + row] * b[col * 4 + 0] +
+        a[1 * 4 + row] * b[col * 4 + 1] +
+        a[2 * 4 + row] * b[col * 4 + 2] +
+        a[3 * 4 + row] * b[col * 4 + 3];
+    }
+  }
+  return out;
+}
+
+function extractTRSFromMat4(m: number[]): { position: Vec3; rotation: Vec3; scale: Vec3 } {
+  const position: Vec3 = [m[12], m[13], m[14]];
+  const sx = Math.hypot(m[0], m[1], m[2]) || 1;
+  const sy = Math.hypot(m[4], m[5], m[6]) || 1;
+  const sz = Math.hypot(m[8], m[9], m[10]) || 1;
+  const scale: Vec3 = [sx, sy, sz];
+
+  // Reconstruct normalized rotation columns (for R = Rz * Ry * Rx)
+  const r00 = m[0] / sx, r10 = m[1] / sx, r20 = m[2] / sx;
+  const r21 = m[6] / sy;
+  const r01 = m[4] / sy, r11 = m[5] / sy;
+  const r22 = m[10] / sz;
+
+  const syAngle = Math.max(-1, Math.min(1, -r20));
+  const ry = Math.asin(syAngle);
+  let rx = 0;
+  let rz = 0;
+  if (Math.abs(Math.cos(ry)) > 1e-5) {
+    rx = Math.atan2(r21, r22);
+    rz = Math.atan2(r10, r00);
+  } else {
+    rx = Math.atan2(-r11 === 0 ? 0 : m[8] / sz, r11);
+    rz = 0;
+    if (syAngle < 0) rx = -rx;
+    void r01;
+  }
+
+  return {
+    position,
+    rotation: [(rx * 180) / Math.PI, (ry * 180) / Math.PI, (rz * 180) / Math.PI],
+    scale,
+  };
+}
+
+function transformPointMat4Arr(m: number[], p: Vec3): Vec3 {
+  return [
+    m[0] * p[0] + m[4] * p[1] + m[8] * p[2] + m[12],
+    m[1] * p[0] + m[5] * p[1] + m[9] * p[2] + m[13],
+    m[2] * p[0] + m[6] * p[1] + m[10] * p[2] + m[14],
+  ];
+}
 
 function lerp(a: number, b: number, t: number): number {
   return a + (b - a) * t;
@@ -499,6 +586,23 @@ export function evaluateSceneFrame(
   const lights = activeScene?.lights ?? project.lights;
   const backgroundColor = activeScene?.backgroundColor ?? project.canvas.backgroundColor;
 
+  const envCfg = activeScene?.environment ?? project.environment;
+  const environment: EvaluatedEnvironment = {
+    skyTopColor: envCfg?.skyTopColor ?? backgroundColor,
+    skyBottomColor: envCfg?.skyBottomColor ?? backgroundColor,
+    fog: envCfg?.fog ?? {
+      enabled: false,
+      color: backgroundColor,
+      near: 400,
+      far: 2000,
+    },
+    bloom: envCfg?.bloom ?? {
+      enabled: false,
+      threshold: 0.72,
+      intensity: 0.45,
+    },
+  };
+
   // Deterministic fixed-timestep physics snapshot
   const physicsSnapshot = project.physics?.enabled
     ? simulatePhysicsUpToFrame(project, clampedFrame)
@@ -507,24 +611,6 @@ export function evaluateSceneFrame(
   const words = project.captions?.wordTimeline ?? project.wordTimeline ?? [];
   const bindings = project.reactiveBindings ?? [];
 
-  // First pass: evaluate raw + physics + reactive layer transforms
-  const preLayers: Array<{
-    layer: KinetaLayer;
-    localTimeSec: number;
-    normalizedTime: number;
-    position: Vec3;
-    rotation: Vec3;
-    scale: Vec3;
-    opacity: number;
-    blur: number;
-    emissiveIntensityOverride?: number;
-    textRevealOverride?: number;
-    particles?: EvaluatedParticle[];
-    chartProgress?: number;
-    codeRevealProgress?: number;
-  }> = [];
-
-  const layerPositions = new Map<string, Vec3>();
   let reactiveShakeBoost = 0;
 
   for (const b of bindings) {
@@ -537,10 +623,29 @@ export function evaluateSceneFrame(
     reactiveShakeBoost += pulse * b.strength;
   }
 
-  for (const layer of activeScene?.layers ?? []) {
-    if (layer.visible === false) continue;
-    if (timeSec < layer.startSec || timeSec > layer.endSec) continue;
+  interface LocalLayerEval {
+    layer: KinetaLayer;
+    active: boolean;
+    localTimeSec: number;
+    normalizedTime: number;
+    localPosition: Vec3;
+    localRotation: Vec3;
+    localScale: Vec3;
+    localMatrix: number[];
+    opacity: number;
+    blur: number;
+    emissiveIntensityOverride?: number;
+    textRevealOverride?: number;
+    chartProgress?: number;
+    codeRevealProgress?: number;
+  }
 
+  const localById = new Map<string, LocalLayerEval>();
+  const sceneLayers = activeScene?.layers ?? [];
+
+  for (const layer of sceneLayers) {
+    const inTime = timeSec >= layer.startSec && timeSec <= layer.endSec;
+    const active = layer.visible !== false && inTime;
     const localTimeSec = timeSec - layer.startSec;
     const layerSpan = Math.max(1e-6, layer.endSec - layer.startSec);
     const normalizedTime = localTimeSec / layerSpan;
@@ -599,18 +704,6 @@ export function evaluateSceneFrame(
       }
     }
 
-    layerPositions.set(layer.id, position);
-
-    let particles: EvaluatedParticle[] | undefined;
-    if (layer.kind === 'particles') {
-      const emitterOrigin: Vec3 = [
-        position[0] + layer.emitterPosition[0],
-        position[1] + layer.emitterPosition[1],
-        position[2] + layer.emitterPosition[2],
-      ];
-      particles = evaluateParticles(layer, emitterOrigin, localTimeSec);
-    }
-
     const chartProgress =
       layer.kind === '2d' && layer.chart
         ? layer.chart.animateProgress ??
@@ -622,20 +715,114 @@ export function evaluateSceneFrame(
         ? layer.codeBlock.revealProgress ?? clamp01(localTimeSec / 1.4)
         : undefined;
 
-    preLayers.push({
+    localById.set(layer.id, {
       layer,
+      active,
       localTimeSec,
       normalizedTime,
-      position,
-      rotation,
-      scale,
+      localPosition: position,
+      localRotation: rotation,
+      localScale: scale,
+      localMatrix: mat4LocalFromTRS(position, rotation, scale),
       opacity: clamp01(opacity),
       blur: Math.max(0, blur),
       emissiveIntensityOverride,
       textRevealOverride,
-      particles,
       chartProgress,
       codeRevealProgress,
+    });
+  }
+
+  // Topological resolution of parent-child transform hierarchy: M_world = M_parent * M_local
+  const worldMatrixById = new Map<string, number[]>();
+  const resolveState = new Map<string, 'visiting' | 'done'>();
+
+  const resolveWorldMatrix = (id: string): number[] | undefined => {
+    const existing = worldMatrixById.get(id);
+    if (existing) return existing;
+    const entry = localById.get(id);
+    if (!entry) return undefined;
+
+    if (resolveState.get(id) === 'visiting') {
+      // Defensive cycle guard
+      return entry.localMatrix;
+    }
+    resolveState.set(id, 'visiting');
+
+    let worldMatrix = entry.localMatrix;
+    const pid = entry.layer.parentId;
+    if (pid && pid !== id && localById.has(pid)) {
+      const parentWorld = resolveWorldMatrix(pid);
+      if (parentWorld) {
+        worldMatrix = mat4Mul(parentWorld, entry.localMatrix);
+      }
+    }
+
+    resolveState.set(id, 'done');
+    worldMatrixById.set(id, worldMatrix);
+    return worldMatrix;
+  };
+
+  for (const layer of sceneLayers) {
+    resolveWorldMatrix(layer.id);
+  }
+
+  // Second pass: assemble world-space active layers & camera follow targets
+  const preLayers: Array<{
+    layer: KinetaLayer;
+    localTimeSec: number;
+    normalizedTime: number;
+    position: Vec3;
+    rotation: Vec3;
+    scale: Vec3;
+    worldMatrix: number[];
+    opacity: number;
+    blur: number;
+    emissiveIntensityOverride?: number;
+    textRevealOverride?: number;
+    particles?: EvaluatedParticle[];
+    chartProgress?: number;
+    codeRevealProgress?: number;
+  }> = [];
+
+  const layerPositions = new Map<string, Vec3>();
+  for (const layer of sceneLayers) {
+    const entry = localById.get(layer.id);
+    const worldMatrix = worldMatrixById.get(layer.id);
+    if (!entry || !worldMatrix) continue;
+
+    const worldTRS = layer.parentId
+      ? extractTRSFromMat4(worldMatrix)
+      : {
+          position: entry.localPosition,
+          rotation: entry.localRotation,
+          scale: entry.localScale,
+        };
+
+    layerPositions.set(layer.id, worldTRS.position);
+    if (!entry.active) continue;
+
+    let particles: EvaluatedParticle[] | undefined;
+    if (layer.kind === 'particles') {
+      const emitterOrigin = transformPointMat4Arr(worldMatrix, layer.emitterPosition);
+      particles = evaluateParticles(layer, emitterOrigin, entry.localTimeSec);
+    }
+
+    preLayers.push({
+      layer,
+      localTimeSec: entry.localTimeSec,
+      normalizedTime: entry.normalizedTime,
+      position: worldTRS.position,
+      rotation: worldTRS.rotation,
+      scale: worldTRS.scale,
+      worldMatrix,
+      opacity: entry.opacity,
+      blur: entry.blur,
+      emissiveIntensityOverride: entry.emissiveIntensityOverride,
+      textRevealOverride: entry.textRevealOverride,
+      particles,
+      chartProgress: entry.chartProgress,
+      codeRevealProgress: entry.codeRevealProgress,
     });
   }
 
@@ -664,6 +851,7 @@ export function evaluateSceneFrame(
       position: item.position,
       rotation: item.rotation,
       scale: item.scale,
+      worldMatrix: item.worldMatrix,
       opacity: item.opacity,
       blur: item.blur,
       emissiveIntensityOverride: item.emissiveIntensityOverride,
@@ -701,15 +889,18 @@ export function evaluateSceneFrame(
     w: project.canvas.width,
     h: project.canvas.height,
     bg: backgroundColor,
+    env: environment,
     cam: camera,
     lights,
     phys: physicsSnapshot?.stateHash,
     cap: activeCaption,
     layers: activeLayers.map((l) => ({
       id: l.id,
+      pid: l.layer.parentId,
       pos: l.position.map((v) => Math.round(v * 1000)),
       rot: l.rotation.map((v) => Math.round(v * 1000)),
       scl: l.scale.map((v) => Math.round(v * 1000)),
+      wm: l.worldMatrix.map((v) => Math.round(v * 1000)),
       op: Math.round(l.opacity * 1000),
       bl: Math.round(l.blur * 100),
       tr: Math.round(l.textReveal * 1000),
@@ -727,6 +918,7 @@ export function evaluateSceneFrame(
     width: project.canvas.width,
     height: project.canvas.height,
     backgroundColor,
+    environment,
     activeSceneId: activeScene?.id ?? 'default',
     activeSceneName: activeScene?.name ?? 'Main Scene',
     camera,

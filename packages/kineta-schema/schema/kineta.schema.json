@@ -33,6 +33,7 @@
       }
     },
     "physics": { "$ref": "#/$defs/physicsWorld" },
+    "environment": { "$ref": "#/$defs/environmentConfig" },
     "camera": { "$ref": "#/$defs/cameraRig" },
     "lights": {
       "type": "array",
@@ -291,6 +292,32 @@
         }
       }
     },
+    "environmentConfig": {
+      "type": "object",
+      "properties": {
+        "skyTopColor": { "type": "string", "pattern": "^#([0-9a-fA-F]{6}|[0-9a-fA-F]{8})$" },
+        "skyBottomColor": { "type": "string", "pattern": "^#([0-9a-fA-F]{6}|[0-9a-fA-F]{8})$" },
+        "fog": {
+          "type": "object",
+          "required": ["enabled", "color", "near", "far"],
+          "properties": {
+            "enabled": { "type": "boolean" },
+            "color": { "type": "string" },
+            "near": { "type": "number", "minimum": 0 },
+            "far": { "type": "number", "exclusiveMinimum": 0 }
+          }
+        },
+        "bloom": {
+          "type": "object",
+          "required": ["enabled", "threshold", "intensity"],
+          "properties": {
+            "enabled": { "type": "boolean" },
+            "threshold": { "type": "number", "minimum": 0, "maximum": 1 },
+            "intensity": { "type": "number", "minimum": 0, "maximum": 4 }
+          }
+        }
+      }
+    },
     "layer": {
       "type": "object",
       "required": ["id", "name", "kind", "startSec", "endSec", "transform"],
@@ -298,19 +325,77 @@
         "id": { "type": "string", "minLength": 1 },
         "name": { "type": "string" },
         "kind": { "type": "string", "enum": ["2d", "2.5d", "2.7d", "3d", "particles"] },
+        "parentId": { "type": "string", "minLength": 1 },
         "startSec": { "type": "number", "minimum": 0 },
         "endSec": { "type": "number", "exclusiveMinimum": 0 },
         "visible": { "type": "boolean" },
         "opacity": { "type": "number", "minimum": 0, "maximum": 1 },
         "blendMode": { "type": "string", "enum": ["normal", "add", "screen", "multiply"] },
+        "castGroundShadow": { "type": "boolean" },
+        "groundY": { "type": "number" },
         "transform": { "$ref": "#/$defs/transform3D" },
+        "meshType": {
+          "type": "string",
+          "enum": [
+            "icosahedron",
+            "octahedron",
+            "torusKnot",
+            "torus",
+            "cube",
+            "sphere",
+            "prismGrid",
+            "cylinder",
+            "cone",
+            "capsule",
+            "plane",
+            "customMesh",
+            "gltf"
+          ]
+        },
+        "radius": { "type": "number", "exclusiveMinimum": 0 },
+        "radiusTop": { "type": "number", "minimum": 0 },
+        "radiusBottom": { "type": "number", "minimum": 0 },
+        "height": { "type": "number", "exclusiveMinimum": 0 },
+        "radialSegments": { "type": "integer", "minimum": 3, "maximum": 128 },
+        "segments": { "type": "integer", "minimum": 3, "maximum": 128 },
+        "width": { "type": "number", "exclusiveMinimum": 0 },
+        "depth": { "type": "number", "exclusiveMinimum": 0 },
+        "subdivisionsX": { "type": "integer", "minimum": 1, "maximum": 128 },
+        "subdivisionsZ": { "type": "integer", "minimum": 1, "maximum": 128 },
+        "heightNoise": {
+          "type": "object",
+          "required": ["amplitude", "frequency", "seed"],
+          "properties": {
+            "amplitude": { "type": "number", "minimum": 0 },
+            "frequency": { "type": "number", "exclusiveMinimum": 0 },
+            "seed": { "type": "integer" }
+          }
+        },
+        "vertices": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/vec3" }
+        },
+        "indices": {
+          "type": "array",
+          "items": { "type": "integer", "minimum": 0 }
+        },
+        "vertexColors": {
+          "type": "array",
+          "items": { "type": "string" }
+        },
         "physics": {
           "type": "object",
           "required": ["bodyType", "mass"],
           "properties": {
             "bodyType": { "type": "string", "enum": ["dynamic", "static", "kinematic"] },
             "mass": { "type": "number", "exclusiveMinimum": 0 },
-            "collider": { "type": "string", "enum": ["sphere", "box", "plane"] }
+            "collider": { "type": "string", "enum": ["sphere", "box", "plane"] },
+            "radius": { "type": "number", "exclusiveMinimum": 0 },
+            "halfExtents": { "$ref": "#/$defs/vec3" },
+            "velocity": { "$ref": "#/$defs/vec3" },
+            "angularVelocity": { "$ref": "#/$defs/vec3" },
+            "restitution": { "type": "number", "minimum": 0, "maximum": 1 },
+            "friction": { "type": "number", "minimum": 0, "maximum": 1 }
           }
         },
         "keyframes": {
@@ -328,6 +413,7 @@
         "startSec": { "type": "number", "minimum": 0 },
         "endSec": { "type": "number", "exclusiveMinimum": 0 },
         "backgroundColor": { "type": "string" },
+        "environment": { "$ref": "#/$defs/environmentConfig" },
         "camera": { "$ref": "#/$defs/cameraRig" },
         "lights": {
           "type": "array",

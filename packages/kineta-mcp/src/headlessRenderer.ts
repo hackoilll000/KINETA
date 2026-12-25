@@ -1,11 +1,13 @@
 import {
   computeStickmanGeometry,
-  getProceduralMesh,
+  getLayerMesh,
   mat4FromTRS,
   mat4LookAt,
   mat4Multiply,
   mat4Perspective,
   projectWorldPoint,
+  transformNormalMat4,
+  transformPointMat4,
   vec3Normalize,
 } from '@kineta/render';
 import {
@@ -179,20 +181,32 @@ function rasterizeTriangleZ(
   }
 }
 
-function transformPointMat4(m: Float32Array, p: Vec3): Vec3 {
-  return [
-    m[0] * p[0] + m[4] * p[1] + m[8] * p[2] + m[12],
-    m[1] * p[0] + m[5] * p[1] + m[9] * p[2] + m[13],
-    m[2] * p[0] + m[6] * p[1] + m[10] * p[2] + m[14],
-  ];
-}
-
-function transformNormalMat4(m: Float32Array, n: Vec3): Vec3 {
-  return vec3Normalize([
-    m[0] * n[0] + m[4] * n[1] + m[8] * n[2],
-    m[1] * n[0] + m[5] * n[1] + m[9] * n[2],
-    m[2] * n[0] + m[6] * n[1] + m[10] * n[2],
-  ]);
+function draw3DGroundShadowRgba(
+  buf: Uint8Array,
+  w: number,
+  h: number,
+  viewProj: Float32Array,
+  ev: EvaluatedLayer,
+  groundY: number
+): void {
+  if (ev.layer.kind !== '3d' || !ev.layer.castGroundShadow) return;
+  const shadowProj = projectWorldPoint([ev.position[0], groundY, ev.position[2]], viewProj, w, h);
+  if (!shadowProj.visible) return;
+  const baseRad = ev.layer.radiusBottom ?? ev.layer.radius ?? (ev.layer.width ? ev.layer.width * 0.35 : 85);
+  const heightAbove = Math.max(0, ev.position[1] - groundY);
+  const shadowScale = Math.max(0.35, 1 - heightAbove / 520);
+  const persp = (h * 0.95) / Math.max(120, shadowProj.w);
+  const rx = Math.max(10, baseRad * 1.15 * Math.max(ev.scale[0], ev.scale[2]) * persp * shadowScale);
+  const ry = Math.max(4, rx * 0.3);
+  for (let dy = -Math.ceil(ry); dy <= Math.ceil(ry); dy++) {
+    for (let dx = -Math.ceil(rx); dx <= Math.ceil(rx); dx++) {
+      const d2 = (dx * dx) / (rx * rx) + (dy * dy) / (ry * ry);
+      if (d2 <= 1) {
+        const alpha = Math.round(255 * (1 - d2) * 0.52 * shadowScale * ev.opacity);
+        blendPx(buf, w, h, Math.round(shadowProj.x + dx), Math.round(shadowProj.y + dy), [0, 0, 0, alpha]);
+      }
+    }
+  }
 }
 
 function rasterizeShaded3DMesh(
@@ -206,14 +220,18 @@ function rasterizeShaded3DMesh(
 ): void {
   if (ev.layer.kind !== '3d') return;
 
-  const mesh = getProceduralMesh(
-    ev.layer.meshType,
-    ev.layer.radius ?? 120,
-    ev.layer.segments ?? 24
-  );
-  const model = mat4FromTRS(ev.position, ev.rotation, ev.scale);
+  const mesh = getLayerMesh(ev.layer);
+  const model =
+    ev.worldMatrix.length === 16
+      ? new Float32Array(ev.worldMatrix)
+      : mat4FromTRS(ev.position, ev.rotation, ev.scale);
   const mat = ev.layer.material;
   const baseRgb = parseHexRgba(mat.color, ev.opacity);
+  const hasVertexColors = Boolean(mesh.colors && mesh.colors.length === mesh.positions.length);
+
+  const fog = evalFrame.environment.fog;
+  const fogRgb = parseHexRgba(fog.color, 1);
+  const fogSpan = Math.max(1, fog.far - fog.near);
 
   const keyLight = evalFrame.lights.find((l) => l.type === 'directional') ?? evalFrame.lights[0];
   const rimLight = evalFrame.lights.find((l) => l.type === 'point');
@@ -269,10 +287,27 @@ function rasterizeShaded3DMesh(
       const fresnel = Math.pow(1 - Math.max(0, N[0] * viewDir[0] + N[1] * viewDir[1] + N[2] * viewDir[2]), 3);
       const rim = Math.max(0, N[0] * rimDir[0] + N[1] * rimDir[1] + N[2] * rimDir[2]) * fresnel * rimInt;
 
+      let ar = baseRgb[0];
+      let ag = baseRgb[1];
+      let ab = baseRgb[2];
+      if (hasVertexColors && mesh.colors) {
+        ar = ((mesh.colors[i0] + mesh.colors[i1] + mesh.colors[i2]) / 3) * 255;
+        ag = ((mesh.colors[i0 + 1] + mesh.colors[i1 + 1] + mesh.colors[i2 + 1]) / 3) * 255;
+        ab = ((mesh.colors[i0 + 2] + mesh.colors[i1 + 2] + mesh.colors[i2 + 2]) / 3) * 255;
+      }
+
       const diffScale = (1 - mat.metalness * 0.45) * ndotl * keyInt;
-      const r = Math.min(255, Math.round(baseRgb[0] * (ambInt + emissive) + (baseRgb[0] * keyRgb[0] / 255) * diffScale + keyRgb[0] * spec + rimRgb[0] * rim));
-      const g = Math.min(255, Math.round(baseRgb[1] * (ambInt + emissive) + (baseRgb[1] * keyRgb[1] / 255) * diffScale + keyRgb[1] * spec + rimRgb[1] * rim));
-      const b = Math.min(255, Math.round(baseRgb[2] * (ambInt + emissive) + (baseRgb[2] * keyRgb[2] / 255) * diffScale + keyRgb[2] * spec + rimRgb[2] * rim));
+      let r = ar * (ambInt + emissive) + (ar * keyRgb[0] / 255) * diffScale + keyRgb[0] * spec + rimRgb[0] * rim;
+      let g = ag * (ambInt + emissive) + (ag * keyRgb[1] / 255) * diffScale + keyRgb[1] * spec + rimRgb[1] * rim;
+      let b = ab * (ambInt + emissive) + (ab * keyRgb[2] / 255) * diffScale + keyRgb[2] * spec + rimRgb[2] * rim;
+
+      if (fog.enabled) {
+        const viewZ = (p0.w + p1.w + p2.w) / 3;
+        const fogFactor = Math.min(1, Math.max(0, (viewZ - fog.near) / fogSpan));
+        r = r + (fogRgb[0] - r) * fogFactor;
+        g = g + (fogRgb[1] - g) * fogFactor;
+        b = b + (fogRgb[2] - b) * fogFactor;
+      }
 
       rasterizeTriangleZ(
         buf,
@@ -282,7 +317,12 @@ function rasterizeShaded3DMesh(
         { x: p0.x, y: p0.y, depth: p0.w },
         { x: p1.x, y: p1.y, depth: p1.w },
         { x: p2.x, y: p2.y, depth: p2.w },
-        [r, g, b, baseRgb[3]]
+        [
+          Math.min(255, Math.max(0, Math.round(r))),
+          Math.min(255, Math.max(0, Math.round(g))),
+          Math.min(255, Math.max(0, Math.round(b))),
+          baseRgb[3],
+        ]
       );
     }
   }
@@ -313,7 +353,10 @@ function rasterize25DCard(
   const layer = ev.layer as Layer25D;
   const hw = (layer.width * ev.scale[0]) / 2;
   const hh = (layer.height * ev.scale[1]) / 2;
-  const model = mat4FromTRS(ev.position, ev.rotation, [1, 1, 1]);
+  const model =
+    ev.worldMatrix.length === 16
+      ? new Float32Array(ev.worldMatrix)
+      : mat4FromTRS(ev.position, ev.rotation, [1, 1, 1]);
 
   const localCorners: Vec3[] = [
     [-hw, hh, 0],
@@ -579,6 +622,99 @@ function rasterize2DLayer(
   }
 }
 
+function applyHeadlessBloom(
+  rgba: Uint8Array,
+  w: number,
+  h: number,
+  threshold: number,
+  intensity: number
+): void {
+  const dw = Math.max(16, Math.floor(w / 4));
+  const dh = Math.max(16, Math.floor(h / 4));
+  const bright = new Float32Array(dw * dh * 3);
+  const thresh255 = Math.max(10, Math.min(254, threshold * 255));
+
+  for (let dy = 0; dy < dh; dy++) {
+    const sy = Math.min(h - 1, Math.floor((dy + 0.5) * (h / dh)));
+    for (let dx = 0; dx < dw; dx++) {
+      const sx = Math.min(w - 1, Math.floor((dx + 0.5) * (w / dw)));
+      const si = (sy * w + sx) * 4;
+      const r = rgba[si];
+      const g = rgba[si + 1];
+      const b = rgba[si + 2];
+      const lum = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+      if (lum > thresh255) {
+        const gain = (lum - thresh255) / Math.max(1, 255 - thresh255);
+        const di = (dy * dw + dx) * 3;
+        bright[di] = r * gain;
+        bright[di + 1] = g * gain;
+        bright[di + 2] = b * gain;
+      }
+    }
+  }
+
+  const tmp = new Float32Array(bright.length);
+  const rad = 3;
+  const span = rad * 2 + 1;
+  for (let y = 0; y < dh; y++) {
+    for (let x = 0; x < dw; x++) {
+      let r = 0, g = 0, b = 0;
+      for (let k = -rad; k <= rad; k++) {
+        const sx = Math.max(0, Math.min(dw - 1, x + k));
+        const si = (y * dw + sx) * 3;
+        r += bright[si];
+        g += bright[si + 1];
+        b += bright[si + 2];
+      }
+      const di = (y * dw + x) * 3;
+      tmp[di] = r / span;
+      tmp[di + 1] = g / span;
+      tmp[di + 2] = b / span;
+    }
+  }
+  for (let y = 0; y < dh; y++) {
+    for (let x = 0; x < dw; x++) {
+      let r = 0, g = 0, b = 0;
+      for (let k = -rad; k <= rad; k++) {
+        const sy = Math.max(0, Math.min(dh - 1, y + k));
+        const si = (sy * dw + x) * 3;
+        r += tmp[si];
+        g += tmp[si + 1];
+        b += tmp[si + 2];
+      }
+      const di = (y * dw + x) * 3;
+      bright[di] = r / span;
+      bright[di + 1] = g / span;
+      bright[di + 2] = b / span;
+    }
+  }
+
+  const scaleInt = Math.max(0, Math.min(1.5, intensity));
+  for (let y = 0; y < h; y++) {
+    const fy = (y / h) * (dh - 1);
+    const y0 = Math.floor(fy);
+    const y1 = Math.min(dh - 1, y0 + 1);
+    const ty = fy - y0;
+    for (let x = 0; x < w; x++) {
+      const fx = (x / w) * (dw - 1);
+      const x0 = Math.floor(fx);
+      const x1 = Math.min(dw - 1, x0 + 1);
+      const tx = fx - x0;
+      const i00 = (y0 * dw + x0) * 3;
+      const i10 = (y0 * dw + x1) * 3;
+      const i01 = (y1 * dw + x0) * 3;
+      const i11 = (y1 * dw + x1) * 3;
+      const br = (bright[i00] * (1 - tx) + bright[i10] * tx) * (1 - ty) + (bright[i01] * (1 - tx) + bright[i11] * tx) * ty;
+      const bg = (bright[i00 + 1] * (1 - tx) + bright[i10 + 1] * tx) * (1 - ty) + (bright[i01 + 1] * (1 - tx) + bright[i11 + 1] * tx) * ty;
+      const bb = (bright[i00 + 2] * (1 - tx) + bright[i10 + 2] * tx) * (1 - ty) + (bright[i01 + 2] * (1 - tx) + bright[i11 + 2] * tx) * ty;
+      const oi = (y * w + x) * 4;
+      rgba[oi] = Math.min(255, Math.round(rgba[oi] + br * scaleInt));
+      rgba[oi + 1] = Math.min(255, Math.round(rgba[oi + 1] + bg * scaleInt));
+      rgba[oi + 2] = Math.min(255, Math.round(rgba[oi + 2] + bb * scaleInt));
+    }
+  }
+}
+
 export function renderHeadlessPreviewRgba(
   project: KinetaProject,
   frameIndex: number,
@@ -586,26 +722,39 @@ export function renderHeadlessPreviewRgba(
 ): { width: number; height: number; rgba: Uint8Array; evaluated: EvaluatedFrame } {
   const evaluated = evaluateSceneFrame(project, frameIndex);
   const aspect = evaluated.height / Math.max(1, evaluated.width);
-  const w = Math.max(64, Math.min(1280, previewWidth));
+  const w = Math.max(64, Math.min(1920, previewWidth));
   const h = Math.max(64, Math.round(w * aspect));
   const rgba = new Uint8Array(w * h * 4);
   const zBuffer = new Float32Array(w * h).fill(Infinity);
 
-  const bg = parseHexRgba(evaluated.backgroundColor, 1);
-  for (let i = 0; i < rgba.length; i += 4) {
-    rgba[i] = bg[0];
-    rgba[i + 1] = bg[1];
-    rgba[i + 2] = bg[2];
-    rgba[i + 3] = 255;
+  const skyTop = parseHexRgba(evaluated.environment.skyTopColor, 1);
+  const skyBot = parseHexRgba(evaluated.environment.skyBottomColor, 1);
+  for (let y = 0; y < h; y++) {
+    const t = h > 1 ? y / (h - 1) : 0;
+    const r = Math.round(skyTop[0] + (skyBot[0] - skyTop[0]) * t);
+    const g = Math.round(skyTop[1] + (skyBot[1] - skyTop[1]) * t);
+    const b = Math.round(skyTop[2] + (skyBot[2] - skyTop[2]) * t);
+    const rowStart = y * w * 4;
+    for (let x = 0; x < w; x++) {
+      const idx = rowStart + x * 4;
+      rgba[idx] = r;
+      rgba[idx + 1] = g;
+      rgba[idx + 2] = b;
+      rgba[idx + 3] = 255;
+    }
   }
 
   const viewProj = mat4Multiply(
     mat4Perspective(evaluated.camera.fov, w / Math.max(1, h), evaluated.camera.near, evaluated.camera.far),
     mat4LookAt(evaluated.camera.position, evaluated.camera.target)
   );
+  const defaultFloorY = project.physics?.floorY ?? -160;
 
   for (const ev of evaluated.layers) {
     if (ev.layer.kind === '3d') {
+      if (ev.layer.castGroundShadow) {
+        draw3DGroundShadowRgba(rgba, w, h, viewProj, ev, ev.layer.groundY ?? defaultFloorY);
+      }
       rasterizeShaded3DMesh(rgba, zBuffer, w, h, viewProj, evaluated, ev);
     } else if (ev.layer.kind === '2.5d') {
       rasterize25DCard(rgba, w, h, viewProj, ev);
@@ -616,6 +765,10 @@ export function renderHeadlessPreviewRgba(
     } else if (ev.layer.kind === '2d') {
       rasterize2DLayer(rgba, w, h, viewProj, ev);
     }
+  }
+
+  if (evaluated.environment.bloom.enabled && evaluated.environment.bloom.intensity > 0.01) {
+    applyHeadlessBloom(rgba, w, h, evaluated.environment.bloom.threshold, evaluated.environment.bloom.intensity);
   }
 
   if (evaluated.activeCaption && evaluated.activeCaption.words.length > 0) {

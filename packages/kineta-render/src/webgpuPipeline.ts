@@ -1,6 +1,6 @@
-import type { EvaluatedCamera, EvaluatedLayer, LightRig, Vec3 } from '@kineta/schema';
+import type { EvaluatedCamera, EvaluatedLayer, FogConfig, Layer3D, LightRig, Vec3 } from '@kineta/schema';
 import {
-  getProceduralMesh,
+  getLayerMesh,
   mat4FromTRS,
   mat4LookAt,
   mat4Multiply,
@@ -48,8 +48,10 @@ interface GpuCanvasContext {
 interface CachedGpuMeshBuffers {
   posBuf: GpuLikeBuffer;
   normBuf: GpuLikeBuffer;
+  colorBuf: GpuLikeBuffer;
   idxBuf: GpuLikeBuffer;
   indexCount: number;
+  hasVertexColors: boolean;
 }
 
 const GPU_BUFFER_USAGE = {
@@ -61,6 +63,27 @@ const GPU_BUFFER_USAGE = {
 const GPU_TEXTURE_USAGE = {
   RENDER_ATTACHMENT: 0x0010,
 };
+
+function layerMeshCacheKey(layer: Layer3D): string {
+  const radius = layer.radius ?? 120;
+  const segs = layer.radialSegments ?? layer.segments ?? 24;
+  switch (layer.meshType) {
+    case 'cylinder':
+      return `cyl:${layer.radiusTop ?? radius}:${layer.radiusBottom ?? radius}:${layer.height ?? radius * 2}:${segs}`;
+    case 'cone':
+      return `cone:${layer.radiusBottom ?? radius}:${layer.height ?? radius * 2}:${segs}`;
+    case 'capsule':
+      return `cap:${radius}:${layer.height ?? radius * 2.5}:${segs}`;
+    case 'plane': {
+      const n = layer.heightNoise;
+      return `plane:${layer.width ?? radius * 4}:${layer.depth ?? layer.width ?? radius * 4}:${layer.subdivisionsX ?? 16}:${layer.subdivisionsZ ?? 16}:${n ? `${n.amplitude}:${n.frequency}:${n.seed}` : 'flat'}`;
+    }
+    case 'customMesh':
+      return `custom:${layer.id}:${layer.vertices?.length ?? 0}:${layer.indices?.length ?? 0}:${layer.vertexColors?.length ?? 0}`;
+    default:
+      return `${layer.meshType}:${Math.round(radius)}:${segs}`;
+  }
+}
 
 /**
  * Tier-1 WebGPU + WGSL 3D mesh pipeline.
@@ -133,6 +156,10 @@ export class WebGPUMeshPipeline {
               arrayStride: 12,
               attributes: [{ shaderLocation: 1, offset: 0, format: 'float32x3' }],
             },
+            {
+              arrayStride: 12,
+              attributes: [{ shaderLocation: 2, offset: 0, format: 'float32x3' }],
+            },
           ],
         },
         fragment: {
@@ -157,7 +184,7 @@ export class WebGPUMeshPipeline {
       });
 
       const uniformBuffer = device.createBuffer({
-        size: 256,
+        size: 288,
         usage: GPU_BUFFER_USAGE.UNIFORM | GPU_BUFFER_USAGE.COPY_DST,
       });
 
@@ -173,15 +200,13 @@ export class WebGPUMeshPipeline {
 
   private getOrCreateMeshBuffers(
     device: GpuLikeDevice,
-    meshType: Parameters<typeof getProceduralMesh>[0],
-    radius: number,
-    segments: number
+    layer: Layer3D
   ): CachedGpuMeshBuffers {
-    const key = `${meshType}:${Math.round(radius)}:${segments}`;
+    const key = layerMeshCacheKey(layer);
     const existing = this.meshBufferCache.get(key);
     if (existing) return existing;
 
-    const mesh = getProceduralMesh(meshType, radius, segments);
+    const mesh = getLayerMesh(layer);
 
     const posBuf = device.createBuffer({
       size: Math.max(16, Math.ceil(mesh.positions.byteLength / 4) * 4),
@@ -195,6 +220,17 @@ export class WebGPUMeshPipeline {
     });
     device.queue.writeBuffer(normBuf, 0, mesh.normals);
 
+    const hasVertexColors = Boolean(mesh.colors && mesh.colors.length === mesh.positions.length);
+    const colorData =
+      hasVertexColors && mesh.colors
+        ? mesh.colors
+        : new Float32Array(mesh.positions.length).fill(1);
+    const colorBuf = device.createBuffer({
+      size: Math.max(16, Math.ceil(colorData.byteLength / 4) * 4),
+      usage: GPU_BUFFER_USAGE.VERTEX | GPU_BUFFER_USAGE.COPY_DST,
+    });
+    device.queue.writeBuffer(colorBuf, 0, colorData);
+
     const idxBytes = Math.max(16, Math.ceil(mesh.indices.byteLength / 4) * 4);
     const idxBuf = device.createBuffer({
       size: idxBytes,
@@ -205,8 +241,10 @@ export class WebGPUMeshPipeline {
     const cached: CachedGpuMeshBuffers = {
       posBuf,
       normBuf,
+      colorBuf,
       idxBuf,
       indexCount: mesh.indices.length,
+      hasVertexColors,
     };
     this.meshBufferCache.set(key, cached);
     return cached;
@@ -217,7 +255,8 @@ export class WebGPUMeshPipeline {
     height: number,
     camera: EvaluatedCamera,
     lights: LightRig[],
-    evLayer: EvaluatedLayer
+    evLayer: EvaluatedLayer,
+    fog?: FogConfig
   ): HTMLCanvasElement | null {
     if (!this.isAvailable() || !this.device || !this.context || !this.uniformBuffer) {
       return null;
@@ -249,7 +288,12 @@ export class WebGPUMeshPipeline {
     const proj = mat4Perspective(camera.fov, aspect, camera.near, camera.far);
     const view = mat4LookAt(camera.position, camera.target);
     const viewProj = mat4Multiply(proj, view);
-    const model = mat4FromTRS(evLayer.position, evLayer.rotation, evLayer.scale);
+    const model =
+      evLayer.worldMatrix.length === 16
+        ? new Float32Array(evLayer.worldMatrix)
+        : mat4FromTRS(evLayer.position, evLayer.rotation, evLayer.scale);
+
+    const meshBuffers = this.getOrCreateMeshBuffers(device, evLayer.layer);
 
     const key = lights.find((l) => l.type === 'directional') ?? lights[0];
     const rim = lights.find((l) => l.type === 'point');
@@ -259,8 +303,9 @@ export class WebGPUMeshPipeline {
     const rimRgb = parseHexColorRgb(rim?.color ?? '#B8C2D4');
     const mat = evLayer.layer.material;
     const baseRgb = parseHexColorRgb(mat.color);
+    const fogRgb = parseHexColorRgb(fog?.color ?? '#121214');
 
-    const uniforms = new Float32Array(64);
+    const uniforms = new Float32Array(72);
     uniforms.set(viewProj, 0);
     uniforms.set(model, 16);
     uniforms.set([camera.position[0], camera.position[1], camera.position[2], 1], 32);
@@ -278,14 +323,17 @@ export class WebGPUMeshPipeline {
       ],
       56
     );
-    device.queue.writeBuffer(this.uniformBuffer, 0, uniforms);
-
-    const meshBuffers = this.getOrCreateMeshBuffers(
-      device,
-      evLayer.layer.meshType,
-      evLayer.layer.radius ?? 120,
-      evLayer.layer.segments ?? 24
+    uniforms.set([fogRgb[0], fogRgb[1], fogRgb[2], fog?.enabled ? 1 : 0], 60);
+    uniforms.set(
+      [
+        fog?.near ?? 400,
+        fog?.far ?? 2000,
+        meshBuffers.hasVertexColors ? 1 : 0,
+        0,
+      ],
+      64
     );
+    device.queue.writeBuffer(this.uniformBuffer, 0, uniforms);
 
     const layout = (this.pipeline as { getBindGroupLayout(i: number): unknown }).getBindGroupLayout(0);
     const bindGroup = device.createBindGroup({
@@ -315,6 +363,7 @@ export class WebGPUMeshPipeline {
     pass.setBindGroup(0, bindGroup);
     pass.setVertexBuffer(0, meshBuffers.posBuf);
     pass.setVertexBuffer(1, meshBuffers.normBuf);
+    pass.setVertexBuffer(2, meshBuffers.colorBuf);
     pass.setIndexBuffer(meshBuffers.idxBuf, 'uint16');
     pass.drawIndexed(meshBuffers.indexCount);
     pass.end();
@@ -328,6 +377,7 @@ export class WebGPUMeshPipeline {
     for (const cached of this.meshBufferCache.values()) {
       cached.posBuf.destroy();
       cached.normBuf.destroy();
+      cached.colorBuf.destroy();
       cached.idxBuf.destroy();
     }
     this.meshBufferCache.clear();
@@ -340,3 +390,4 @@ export class WebGPUMeshPipeline {
     this.ready = false;
   }
 }
+

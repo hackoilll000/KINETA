@@ -14,7 +14,10 @@ use tokio::sync::Semaphore;
 
 use cache::DeltaCache;
 use ffmpeg::{AudioMuxTrack, FfmpegPipe};
-use schema::{evaluate_frame, validate_project, KinetaProject};
+use schema::{
+    evaluate_frame, evaluate_frame_with_physics, prebake_physics_timeline, validate_project,
+    KinetaProject,
+};
 use software_render::render_frame_rgba_software;
 
 #[derive(Debug, Clone, ValueEnum)]
@@ -457,6 +460,7 @@ async fn run(cli: Cli) -> Result<ExitCode> {
             )
             .await?;
 
+            let physics_timeline = Arc::new(prebake_physics_timeline(&project, total_frames));
             let sem = Arc::new(Semaphore::new(effective_workers));
             let mut cache_hits = 0u32;
             let mut rendered_frames = 0u32;
@@ -468,11 +472,16 @@ async fn run(cli: Cli) -> Result<ExitCode> {
 
                 for idx in start..end {
                     let proj = Arc::clone(&project);
+                    let timeline = Arc::clone(&physics_timeline);
                     let c = Arc::clone(&cache);
                     let permit = Arc::clone(&sem).acquire_owned().await?;
-                    handles.push(tokio::spawn(async move {
+                    handles.push(tokio::task::spawn_blocking(move || {
                         let _permit = permit;
-                        let eval = evaluate_frame(&proj, idx);
+                        let eval = evaluate_frame_with_physics(
+                            &proj,
+                            idx,
+                            timeline.get(idx as usize),
+                        );
                         let hash = DeltaCache::compute_frame_hash(&eval);
                         if let Some(cached) = c.get(&hash) {
                             return Ok::<(Vec<u8>, bool), anyhow::Error>((cached, true));

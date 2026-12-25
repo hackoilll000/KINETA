@@ -119,11 +119,14 @@ export interface BaseLayer {
   id: string;
   name: string;
   kind: LayerKind;
+  parentId?: string;
   startSec: number;
   endSec: number;
   visible?: boolean;
   opacity?: number;
   blendMode?: BlendMode;
+  castGroundShadow?: boolean;
+  groundY?: number;
   transform: Transform3D;
   keyframes?: LayerKeyframe[];
   physics?: RigidBodyConfig;
@@ -281,7 +284,18 @@ export type Mesh3DType =
   | 'cube'
   | 'sphere'
   | 'prismGrid'
+  | 'cylinder'
+  | 'cone'
+  | 'capsule'
+  | 'plane'
+  | 'customMesh'
   | 'gltf';
+
+export interface HeightNoiseConfig {
+  amplitude: number;
+  frequency: number;
+  seed: number;
+}
 
 export interface Material3DConfig {
   color: string;
@@ -298,7 +312,19 @@ export interface Layer3D extends BaseLayer {
   meshType: Mesh3DType;
   gltfUrl?: string;
   radius?: number;
+  radiusTop?: number;
+  radiusBottom?: number;
+  height?: number;
+  radialSegments?: number;
   segments?: number;
+  width?: number;
+  depth?: number;
+  subdivisionsX?: number;
+  subdivisionsZ?: number;
+  heightNoise?: HeightNoiseConfig;
+  vertices?: Vec3[];
+  indices?: number[];
+  vertexColors?: string[];
   material: Material3DConfig;
 }
 
@@ -374,12 +400,33 @@ export interface CaptionsConfig {
   wordTimeline?: WordTimelineItem[];
 }
 
+export interface FogConfig {
+  enabled: boolean;
+  color: string;
+  near: number;
+  far: number;
+}
+
+export interface BloomConfig {
+  enabled: boolean;
+  threshold: number;
+  intensity: number;
+}
+
+export interface EnvironmentConfig {
+  skyTopColor?: string;
+  skyBottomColor?: string;
+  fog?: FogConfig;
+  bloom?: BloomConfig;
+}
+
 export interface KinetaScene {
   id: string;
   name: string;
   startSec: number;
   endSec: number;
   backgroundColor?: string;
+  environment?: EnvironmentConfig;
   camera?: CameraRig;
   lights?: LightRig[];
   layers: KinetaLayer[];
@@ -409,6 +456,7 @@ export interface KinetaProject {
   canvas: CanvasConfig;
   camera: CameraRig;
   lights: LightRig[];
+  environment?: EnvironmentConfig;
   physics?: PhysicsWorldConfig & { joints?: PhysicsJointConfig[] };
   audio?: AudioTrack[];
   audioTracks?: AudioTrack[];
@@ -485,6 +533,7 @@ export interface EvaluatedLayer {
   position: Vec3;
   rotation: Vec3;
   scale: Vec3;
+  worldMatrix: number[]; // column-major 4x4 transform matrix (M_world = M_parent * M_local)
   opacity: number;
   blur: number;
   colorOverride?: string;
@@ -497,6 +546,13 @@ export interface EvaluatedLayer {
   cameraDistance: number;
 }
 
+export interface EvaluatedEnvironment {
+  skyTopColor: string;
+  skyBottomColor: string;
+  fog: FogConfig;
+  bloom: BloomConfig;
+}
+
 export interface EvaluatedFrame {
   frameIndex: number;
   timeSec: number;
@@ -504,6 +560,7 @@ export interface EvaluatedFrame {
   width: number;
   height: number;
   backgroundColor: string;
+  environment: EvaluatedEnvironment;
   activeSceneId: string;
   activeSceneName: string;
   camera: EvaluatedCamera;

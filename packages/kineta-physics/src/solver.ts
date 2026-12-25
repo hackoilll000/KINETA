@@ -29,6 +29,7 @@ function cloneBodies(
     const b = bodies[key];
     out[key] = {
       ...b,
+      halfExtents: cloneVec3(b.halfExtents),
       position: cloneVec3(b.position),
       rotation: cloneVec3(b.rotation),
       velocity: cloneVec3(b.velocity),
@@ -72,21 +73,36 @@ function buildInitialBodies(
       if (bodies[layer.id]) continue;
 
       const phys = layer.physics;
-      const scaleMax = Math.max(
-        Math.abs(layer.transform.scale[0]),
-        Math.abs(layer.transform.scale[1]),
-        Math.abs(layer.transform.scale[2]),
-        0.1
-      );
+      const sx = Math.max(0.1, Math.abs(layer.transform.scale[0]));
+      const sy = Math.max(0.1, Math.abs(layer.transform.scale[1]));
+      const sz = Math.max(0.1, Math.abs(layer.transform.scale[2]));
+      const scaleMax = Math.max(sx, sy, sz);
+
+      let halfExtents: PhysicsVec3;
+      if (phys.halfExtents) {
+        halfExtents = [
+          Math.max(1, Math.abs(phys.halfExtents[0])),
+          Math.max(1, Math.abs(phys.halfExtents[1])),
+          Math.max(1, Math.abs(phys.halfExtents[2])),
+        ];
+      } else if (layer.width !== undefined && layer.height !== undefined) {
+        const d = layer.depth ?? Math.min(layer.width, layer.height);
+        halfExtents = [
+          Math.max(1, layer.width * 0.5 * sx),
+          Math.max(1, layer.height * 0.5 * sy),
+          Math.max(1, d * 0.5 * sz),
+        ];
+      } else if (layer.radius !== undefined) {
+        const r = layer.radius * 0.72;
+        halfExtents = [Math.max(1, r * sx), Math.max(1, r * sy), Math.max(1, r * sz)];
+      } else {
+        halfExtents = [48 * sx, 48 * sy, 48 * sz];
+      }
 
       let colliderRadius = phys.radius ?? 0;
       if (colliderRadius <= 0) {
         if (phys.halfExtents) {
-          colliderRadius = Math.max(
-            phys.halfExtents[0],
-            phys.halfExtents[1],
-            phys.halfExtents[2]
-          );
+          colliderRadius = Math.max(halfExtents[0], halfExtents[1], halfExtents[2]);
         } else if (layer.radius !== undefined) {
           colliderRadius = layer.radius * scaleMax * 0.72;
         } else if (layer.width !== undefined && layer.height !== undefined) {
@@ -105,6 +121,7 @@ function buildInitialBodies(
         mass: Math.max(0.05, phys.mass || 1),
         collider: phys.collider ?? 'sphere',
         colliderRadius,
+        halfExtents,
         restitution: Math.min(1, Math.max(0, phys.restitution ?? defaultRestitution)),
         friction: Math.min(1, Math.max(0, phys.friction ?? 0.25)),
         position: cloneVec3(layer.transform.position),
@@ -340,14 +357,15 @@ function stepPhysicsSubstep(
     applyJoints(bodies, joints, subDt, simTimeSec);
   }
 
-  // 3. Floor plane collision
+  // 3. Floor plane & explicit plane-collider body resolution
   if (floorY !== undefined && Number.isFinite(floorY)) {
     for (const key of keys) {
       const b = bodies[key];
       if (b.bodyType !== 'dynamic' || b.collider === 'plane') continue;
       if (simTimeSec < b.startSec || simTimeSec > b.endSec) continue;
 
-      const minY = floorY + b.colliderRadius;
+      const supportY = b.collider === 'box' ? b.halfExtents[1] : b.colliderRadius;
+      const minY = floorY + supportY;
       if (b.position[1] < minY) {
         b.position[1] = minY;
         if (b.velocity[1] < 0) {
@@ -363,7 +381,37 @@ function stepPhysicsSubstep(
     }
   }
 
-  // 4. Pairwise dynamic/static bounding sphere resolution
+  for (const planeKey of keys) {
+    const plane = bodies[planeKey];
+    if (plane.collider !== 'plane') continue;
+    if (simTimeSec < plane.startSec || simTimeSec > plane.endSec) continue;
+    const planeY = plane.position[1];
+
+    for (const key of keys) {
+      const b = bodies[key];
+      if (b.id === plane.id || b.bodyType !== 'dynamic' || b.collider === 'plane') continue;
+      if (simTimeSec < b.startSec || simTimeSec > b.endSec) continue;
+
+      const supportY = b.collider === 'box' ? b.halfExtents[1] : b.colliderRadius;
+      const minY = planeY + supportY;
+      if (b.position[1] < minY) {
+        b.position[1] = minY;
+        if (b.velocity[1] < 0) {
+          const e = Math.min(b.restitution, plane.restitution);
+          const bounce = -b.velocity[1] * e;
+          b.velocity[1] = Math.abs(bounce) < 6 ? 0 : bounce;
+        }
+        const combinedFriction = Math.max(b.friction, plane.friction);
+        const frictionScale = Math.max(0, 1 - combinedFriction * subDt * 6);
+        b.velocity[0] *= frictionScale;
+        b.velocity[2] *= frictionScale;
+        b.angularVelocity[0] *= frictionScale;
+        b.angularVelocity[2] *= frictionScale;
+      }
+    }
+  }
+
+  // 4. Pairwise dynamic/static collision resolution (sphere-sphere, box-box AABB, sphere-box)
   for (let i = 0; i < keys.length; i++) {
     const a = bodies[keys[i]];
     if (simTimeSec < a.startSec || simTimeSec > a.endSec) continue;
@@ -373,18 +421,114 @@ function stepPhysicsSubstep(
       if (a.bodyType !== 'dynamic' && b.bodyType !== 'dynamic') continue;
       if (a.collider === 'plane' || b.collider === 'plane') continue;
 
-      const dx = b.position[0] - a.position[0];
-      const dy = b.position[1] - a.position[1];
-      const dz = b.position[2] - a.position[2];
-      const minDist = a.colliderRadius + b.colliderRadius;
-      const distSq = dx * dx + dy * dy + dz * dz;
-      if (distSq >= minDist * minDist || distSq < 1e-8) continue;
+      let nx = 0;
+      let ny = 0;
+      let nz = 0;
+      let overlap = 0;
+      let hit = false;
 
-      const dist = Math.sqrt(distSq);
-      const nx = dx / dist;
-      const ny = dy / dist;
-      const nz = dz / dist;
-      const overlap = minDist - dist;
+      if (a.collider === 'box' && b.collider === 'box') {
+        const dx = b.position[0] - a.position[0];
+        const dy = b.position[1] - a.position[1];
+        const dz = b.position[2] - a.position[2];
+        const ox = a.halfExtents[0] + b.halfExtents[0] - Math.abs(dx);
+        const oy = a.halfExtents[1] + b.halfExtents[1] - Math.abs(dy);
+        const oz = a.halfExtents[2] + b.halfExtents[2] - Math.abs(dz);
+        if (ox > 0 && oy > 0 && oz > 0) {
+          hit = true;
+          if (oy <= ox && oy <= oz) {
+            ny = dy >= 0 ? 1 : -1;
+            overlap = oy;
+          } else if (ox <= oz) {
+            nx = dx >= 0 ? 1 : -1;
+            overlap = ox;
+          } else {
+            nz = dz >= 0 ? 1 : -1;
+            overlap = oz;
+          }
+        }
+      } else if (a.collider === 'box' || b.collider === 'box') {
+        const aIsSphere = a.collider !== 'box';
+        const sph = aIsSphere ? a : b;
+        const box = aIsSphere ? b : a;
+        const cx = Math.max(
+          box.position[0] - box.halfExtents[0],
+          Math.min(sph.position[0], box.position[0] + box.halfExtents[0])
+        );
+        const cy = Math.max(
+          box.position[1] - box.halfExtents[1],
+          Math.min(sph.position[1], box.position[1] + box.halfExtents[1])
+        );
+        const cz = Math.max(
+          box.position[2] - box.halfExtents[2],
+          Math.min(sph.position[2], box.position[2] + box.halfExtents[2])
+        );
+        const sx = sph.position[0] - cx;
+        const sy = sph.position[1] - cy;
+        const sz = sph.position[2] - cz;
+        const distSq = sx * sx + sy * sy + sz * sz;
+
+        if (distSq < sph.colliderRadius * sph.colliderRadius) {
+          hit = true;
+          let dirX = 0;
+          let dirY = 1;
+          let dirZ = 0;
+          if (distSq > 1e-8) {
+            const dist = Math.sqrt(distSq);
+            dirX = sx / dist;
+            dirY = sy / dist;
+            dirZ = sz / dist;
+            overlap = sph.colliderRadius - dist;
+          } else {
+            // Sphere center inside box: push out along nearest face
+            const px = box.halfExtents[0] - Math.abs(sph.position[0] - box.position[0]);
+            const py = box.halfExtents[1] - Math.abs(sph.position[1] - box.position[1]);
+            const pz = box.halfExtents[2] - Math.abs(sph.position[2] - box.position[2]);
+            if (py <= px && py <= pz) {
+              dirX = 0;
+              dirY = sph.position[1] >= box.position[1] ? 1 : -1;
+              dirZ = 0;
+              overlap = sph.colliderRadius + py;
+            } else if (px <= pz) {
+              dirX = sph.position[0] >= box.position[0] ? 1 : -1;
+              dirY = 0;
+              dirZ = 0;
+              overlap = sph.colliderRadius + px;
+            } else {
+              dirX = 0;
+              dirY = 0;
+              dirZ = sph.position[2] >= box.position[2] ? 1 : -1;
+              overlap = sph.colliderRadius + pz;
+            }
+          }
+          // Normal must point from A -> B
+          if (aIsSphere) {
+            nx = -dirX;
+            ny = -dirY;
+            nz = -dirZ;
+          } else {
+            nx = dirX;
+            ny = dirY;
+            nz = dirZ;
+          }
+        }
+      } else {
+        const dx = b.position[0] - a.position[0];
+        const dy = b.position[1] - a.position[1];
+        const dz = b.position[2] - a.position[2];
+        const minDist = a.colliderRadius + b.colliderRadius;
+        const distSq = dx * dx + dy * dy + dz * dz;
+        if (distSq < minDist * minDist && distSq >= 1e-8) {
+          const dist = Math.sqrt(distSq);
+          nx = dx / dist;
+          ny = dy / dist;
+          nz = dz / dist;
+          overlap = minDist - dist;
+          hit = true;
+        }
+      }
+
+      if (!hit || overlap <= 0) continue;
 
       const invMassA = a.bodyType === 'dynamic' ? 1 / a.mass : 0;
       const invMassB = b.bodyType === 'dynamic' ? 1 / b.mass : 0;
@@ -413,6 +557,25 @@ function stepPhysicsSubstep(
       b.velocity[0] += jImpulse * invMassB * nx;
       b.velocity[1] += jImpulse * invMassB * ny;
       b.velocity[2] += jImpulse * invMassB * nz;
+
+      // Tangential friction impulse for box/sphere contacts
+      const tx = rvx - velAlongNormal * nx;
+      const ty = rvy - velAlongNormal * ny;
+      const tz = rvz - velAlongNormal * nz;
+      const tLen = Math.hypot(tx, ty, tz);
+      if (tLen > 1e-5) {
+        const mu = Math.min(a.friction, b.friction) * 0.35;
+        const jt = Math.min(jImpulse * mu, tLen / invMassSum);
+        const ux = tx / tLen;
+        const uy = ty / tLen;
+        const uz = tz / tLen;
+        a.velocity[0] += jt * invMassA * ux;
+        a.velocity[1] += jt * invMassA * uy;
+        a.velocity[2] += jt * invMassA * uz;
+        b.velocity[0] -= jt * invMassB * ux;
+        b.velocity[1] -= jt * invMassB * uy;
+        b.velocity[2] -= jt * invMassB * uz;
+      }
     }
   }
 }
@@ -436,6 +599,7 @@ function buildProjectSignature(project: PhysicsProjectInput): string {
             r: l.radius,
             w: l.width,
             h: l.height,
+            d: l.depth,
             p: l.physics,
           })),
       })),

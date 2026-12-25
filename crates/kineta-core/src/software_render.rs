@@ -1,4 +1,4 @@
-use crate::schema::{EvaluatedFrameState, EvaluatedLayerState, Vec3};
+use crate::schema::{EvaluatedFrameState, EvaluatedLayerState, HeightNoiseConfig, Layer, Vec3};
 
 fn parse_hex_rgba(hex: &str, alpha_mul: f64) -> [u8; 4] {
     let clean = hex.trim_start_matches('#');
@@ -82,30 +82,12 @@ fn project_point(
     Some((sx, sy, z))
 }
 
-fn transform_trs(v: Vec3, pos: Vec3, rot_deg: Vec3, scale: Vec3) -> Vec3 {
-    let mut p = [v[0] * scale[0], v[1] * scale[1], v[2] * scale[2]];
-    let (rx, ry, rz) = (
-        rot_deg[0].to_radians(),
-        rot_deg[1].to_radians(),
-        rot_deg[2].to_radians(),
-    );
-    let (sx, cx) = rx.sin_cos();
-    let (sy, cy) = ry.sin_cos();
-    let (sz, cz) = rz.sin_cos();
-
-    let y1 = p[1] * cx - p[2] * sx;
-    let z1 = p[1] * sx + p[2] * cx;
-    p[1] = y1;
-    p[2] = z1;
-
-    let x2 = p[0] * cy + p[2] * sy;
-    let z2 = -p[0] * sy + p[2] * cy;
-    p[0] = x2;
-    p[2] = z2;
-
-    let x3 = p[0] * cz - p[1] * sz;
-    let y3 = p[0] * sz + p[1] * cz;
-    [x3 + pos[0], y3 + pos[1], p[2] + pos[2]]
+fn transform_point_mat4(m: &[f64; 16], p: Vec3) -> Vec3 {
+    [
+        m[0] * p[0] + m[4] * p[1] + m[8] * p[2] + m[12],
+        m[1] * p[0] + m[5] * p[1] + m[9] * p[2] + m[13],
+        m[2] * p[0] + m[6] * p[1] + m[10] * p[2] + m[14],
+    ]
 }
 
 fn draw_line_thick(
@@ -235,7 +217,106 @@ fn rasterize_triangle_z(
     }
 }
 
-fn build_mesh_triangles(mesh_type: &str, radius: f64, segments: u32) -> (Vec<Vec3>, Vec<[usize; 3]>) {
+fn hash2i(ix: i32, iz: i32, seed: i32) -> f64 {
+    let mut h = ix
+        .wrapping_mul(374_761_393)
+        .wrapping_add(iz.wrapping_mul(668_265_263))
+        .wrapping_add(seed.wrapping_mul(1_442_695_041));
+    let uh = (h as u32) ^ ((h as u32) >> 13);
+    h = (uh as i32).wrapping_mul(1_274_126_177);
+    let final_u = (h as u32) ^ ((h as u32) >> 16);
+    ((final_u % 100_000) as f64) / 100_000.0
+}
+
+fn sample_plane_height(x: f64, z: f64, noise: Option<&HeightNoiseConfig>) -> f64 {
+    let Some(n) = noise else {
+        return 0.0;
+    };
+    if n.amplitude == 0.0 {
+        return 0.0;
+    }
+    let freq = n.frequency.max(0.0001);
+    let sx = x * freq;
+    let sz = z * freq;
+    let ix = sx.floor() as i32;
+    let iz = sz.floor() as i32;
+    let fx = sx - (ix as f64);
+    let fz = sz - (iz as f64);
+    let ux = fx * fx * (3.0 - 2.0 * fx);
+    let uz = fz * fz * (3.0 - 2.0 * fz);
+    let seed = n.seed as i32;
+
+    let n00 = hash2i(ix, iz, seed);
+    let n10 = hash2i(ix + 1, iz, seed);
+    let n01 = hash2i(ix, iz + 1, seed);
+    let n11 = hash2i(ix + 1, iz + 1, seed);
+    let nx0 = n00 + (n10 - n00) * ux;
+    let nx1 = n01 + (n11 - n01) * ux;
+    (nx0 + (nx1 - nx0) * uz - 0.5) * 2.0 * n.amplitude
+}
+
+fn build_cylinder_mesh(
+    radius_top: f64,
+    radius_bottom: f64,
+    height: f64,
+    radial_segs: u32,
+) -> (Vec<Vec3>, Vec<[usize; 3]>) {
+    let segs = radial_segs.clamp(6, 64) as usize;
+    let half_h = height * 0.5;
+    let mut verts = Vec::new();
+    let mut tris = Vec::new();
+
+    for y_step in 0..=1 {
+        let y = if y_step == 0 { half_h } else { -half_h };
+        let r = if y_step == 0 { radius_top } else { radius_bottom };
+        for i in 0..=segs {
+            let theta = (i as f64 / segs as f64) * std::f64::consts::TAU;
+            verts.push([theta.cos() * r, y, theta.sin() * r]);
+        }
+    }
+    let stride = segs + 1;
+    for i in 0..segs {
+        let top_a = i;
+        let top_b = i + 1;
+        let bot_a = stride + i;
+        let bot_b = stride + i + 1;
+        tris.push([top_a, top_b, bot_a]);
+        tris.push([top_b, bot_b, bot_a]);
+    }
+    if radius_top > 0.001 {
+        let center_idx = verts.len();
+        verts.push([0.0, half_h, 0.0]);
+        let ring_start = verts.len();
+        for i in 0..=segs {
+            let theta = (i as f64 / segs as f64) * std::f64::consts::TAU;
+            verts.push([theta.cos() * radius_top, half_h, theta.sin() * radius_top]);
+        }
+        for i in 0..segs {
+            tris.push([center_idx, ring_start + i + 1, ring_start + i]);
+        }
+    }
+    if radius_bottom > 0.001 {
+        let center_idx = verts.len();
+        verts.push([0.0, -half_h, 0.0]);
+        let ring_start = verts.len();
+        for i in 0..=segs {
+            let theta = (i as f64 / segs as f64) * std::f64::consts::TAU;
+            verts.push([theta.cos() * radius_bottom, -half_h, theta.sin() * radius_bottom]);
+        }
+        for i in 0..segs {
+            tris.push([center_idx, ring_start + i, ring_start + i + 1]);
+        }
+    }
+    (verts, tris)
+}
+
+fn build_mesh_triangles(
+    layer: &Layer,
+) -> (Vec<Vec3>, Vec<[usize; 3]>, Option<Vec<[u8; 4]>>) {
+    let mesh_type = layer.mesh_type.as_deref().unwrap_or("icosahedron");
+    let radius = layer.radius.unwrap_or(120.0);
+    let segments = layer.radial_segments.or(layer.segments).unwrap_or(24);
+
     match mesh_type {
         "octahedron" => (
             vec![
@@ -250,6 +331,7 @@ fn build_mesh_triangles(mesh_type: &str, radius: f64, segments: u32) -> (Vec<Vec
                 [0, 2, 1], [0, 1, 4], [0, 4, 3], [0, 3, 2],
                 [5, 1, 2], [5, 4, 1], [5, 3, 4], [5, 2, 3],
             ],
+            None,
         ),
         "cube" | "prismGrid" => {
             let r = radius * 0.72;
@@ -263,9 +345,10 @@ fn build_mesh_triangles(mesh_type: &str, radius: f64, segments: u32) -> (Vec<Vec
                     [5, 4, 7], [5, 7, 6], [4, 0, 3], [4, 3, 7],
                     [3, 2, 6], [3, 6, 7], [4, 5, 1], [4, 1, 0],
                 ],
+                None,
             )
         }
-        "torus" | "torusKnot" => {
+        "torus" => {
             let r_seg = segments.max(16) as usize;
             let t_seg = 12usize;
             let tube = radius * 0.14;
@@ -293,7 +376,55 @@ fn build_mesh_triangles(mesh_type: &str, radius: f64, segments: u32) -> (Vec<Vec
                     tris.push([b, c, d]);
                 }
             }
-            (verts, tris)
+            (verts, tris, None)
+        }
+        "torusKnot" => {
+            let tub_seg = (segments * 3).max(64) as usize;
+            let rad_seg = 12usize;
+            let scale = radius * 0.42;
+            let tube = (radius * 0.16).max(4.0);
+            let curve_pt = |u: f64| -> Vec3 {
+                let p = 2.0;
+                let q = 3.0;
+                let r = 2.0 + (u * q).cos();
+                [
+                    scale * r * (u * p).cos(),
+                    scale * r * (u * p).sin(),
+                    scale * 1.15 * (u * q).sin(),
+                ]
+            };
+            let mut verts = Vec::new();
+            let mut tris = Vec::new();
+            for i in 0..=tub_seg {
+                let u = (i as f64 / tub_seg as f64) * std::f64::consts::TAU;
+                let c = curve_pt(u);
+                let cn = curve_pt(u + 0.005);
+                let t = normalize([cn[0] - c[0], cn[1] - c[1], cn[2] - c[2]]);
+                let ref_up = if t[2].abs() < 0.9 { [0.0, 0.0, 1.0] } else { [0.0, 1.0, 0.0] };
+                let b = normalize(cross(t, ref_up));
+                let n = cross(b, t);
+                for j in 0..=rad_seg {
+                    let v = (j as f64 / rad_seg as f64) * std::f64::consts::TAU;
+                    let (sv, cv) = v.sin_cos();
+                    verts.push([
+                        c[0] + tube * (n[0] * cv + b[0] * sv),
+                        c[1] + tube * (n[1] * cv + b[1] * sv),
+                        c[2] + tube * (n[2] * cv + b[2] * sv),
+                    ]);
+                }
+            }
+            let stride = rad_seg + 1;
+            for i in 0..tub_seg {
+                for j in 0..rad_seg {
+                    let a = i * stride + j;
+                    let b = (i + 1) * stride + j;
+                    let c = (i + 1) * stride + j + 1;
+                    let d = i * stride + j + 1;
+                    tris.push([a, b, d]);
+                    tris.push([b, c, d]);
+                }
+            }
+            (verts, tris, None)
         }
         "sphere" => {
             let rings = 12usize;
@@ -322,7 +453,113 @@ fn build_mesh_triangles(mesh_type: &str, radius: f64, segments: u32) -> (Vec<Vec
                     tris.push([b, c, d]);
                 }
             }
-            (verts, tris)
+            (verts, tris, None)
+        }
+        "cylinder" => {
+            let (v, t) = build_cylinder_mesh(
+                layer.radius_top.unwrap_or(radius),
+                layer.radius_bottom.unwrap_or(radius),
+                layer.height.unwrap_or(radius * 2.0),
+                segments,
+            );
+            (v, t, None)
+        }
+        "cone" => {
+            let (v, t) = build_cylinder_mesh(
+                0.0,
+                layer.radius_bottom.unwrap_or(radius),
+                layer.height.unwrap_or(radius * 2.0),
+                segments,
+            );
+            (v, t, None)
+        }
+        "capsule" => {
+            let segs = segments.clamp(8, 48) as usize;
+            let hemi = 6usize;
+            let total_rings = hemi * 2 + 1;
+            let height = layer.height.unwrap_or(radius * 2.5);
+            let cyl_half = (height * 0.5 - radius).max(0.0);
+            let mut verts = Vec::new();
+            let mut tris = Vec::new();
+            for r in 0..=total_rings {
+                let (phi, y_off) = if r <= hemi {
+                    ((r as f64 / hemi as f64) * std::f64::consts::FRAC_PI_2, cyl_half)
+                } else {
+                    (
+                        std::f64::consts::FRAC_PI_2
+                            + ((r - (hemi + 1)) as f64 / hemi as f64) * std::f64::consts::FRAC_PI_2,
+                        -cyl_half,
+                    )
+                };
+                let (sp, cp) = phi.sin_cos();
+                for s in 0..=segs {
+                    let theta = (s as f64 / segs as f64) * std::f64::consts::TAU;
+                    verts.push([
+                        theta.cos() * sp * radius,
+                        y_off + cp * radius,
+                        theta.sin() * sp * radius,
+                    ]);
+                }
+            }
+            let stride = segs + 1;
+            for r in 0..total_rings {
+                for s in 0..segs {
+                    let a = r * stride + s;
+                    let b = (r + 1) * stride + s;
+                    let c = (r + 1) * stride + s + 1;
+                    let d = r * stride + s + 1;
+                    tris.push([a, b, d]);
+                    tris.push([b, c, d]);
+                }
+            }
+            (verts, tris, None)
+        }
+        "plane" => {
+            let w = layer.width.unwrap_or(radius * 4.0);
+            let d = layer.depth.unwrap_or(w);
+            let sx = layer.subdivisions_x.unwrap_or(16).clamp(1, 96) as usize;
+            let sz = layer.subdivisions_z.unwrap_or(16).clamp(1, 96) as usize;
+            let mut verts = Vec::new();
+            let mut tris = Vec::new();
+            for iz in 0..=sz {
+                let z = (iz as f64 / sz as f64 - 0.5) * d;
+                for ix in 0..=sx {
+                    let x = (ix as f64 / sx as f64 - 0.5) * w;
+                    let y = sample_plane_height(x, z, layer.height_noise.as_ref());
+                    verts.push([x, y, z]);
+                }
+            }
+            let stride = sx + 1;
+            for iz in 0..sz {
+                for ix in 0..sx {
+                    let a = iz * stride + ix;
+                    let b = a + 1;
+                    let c = (iz + 1) * stride + ix;
+                    let d = c + 1;
+                    tris.push([a, c, b]);
+                    tris.push([b, c, d]);
+                }
+            }
+            (verts, tris, None)
+        }
+        "customMesh" => {
+            let verts = layer
+                .vertices
+                .clone()
+                .unwrap_or_else(|| vec![[-60.0, -60.0, 0.0], [60.0, -60.0, 0.0], [0.0, 80.0, 0.0]]);
+            let raw_idx = layer.indices.as_deref().unwrap_or(&[]);
+            let mut tris = Vec::new();
+            for chunk in raw_idx.chunks_exact(3) {
+                if chunk[0] < verts.len() && chunk[1] < verts.len() && chunk[2] < verts.len() {
+                    tris.push([chunk[0], chunk[1], chunk[2]]);
+                }
+            }
+            let vcols = layer.vertex_colors.as_ref().map(|cols| {
+                cols.iter()
+                    .map(|c| parse_hex_rgba(c, 1.0))
+                    .collect::<Vec<[u8; 4]>>()
+            });
+            (verts, tris, vcols)
         }
         _ => {
             let t = (1.0 + 5.0_f64.sqrt()) * 0.5;
@@ -344,7 +581,57 @@ fn build_mesh_triangles(mesh_type: &str, radius: f64, segments: u32) -> (Vec<Vec
                 [3, 9, 4], [3, 4, 2], [3, 2, 6], [3, 6, 8], [3, 8, 9],
                 [4, 9, 5], [2, 4, 11], [6, 2, 10], [8, 6, 7], [9, 8, 1],
             ];
-            (verts, tris)
+            (verts, tris, None)
+        }
+    }
+}
+
+fn draw_3d_ground_shadow(
+    buf: &mut [u8],
+    frame: &EvaluatedFrameState,
+    ev: &EvaluatedLayerState,
+    ground_y: f64,
+) {
+    if ev.layer.cast_ground_shadow != Some(true) {
+        return;
+    }
+    let Some((gx, gy_s, gz)) = project_point(
+        [ev.position[0], ground_y, ev.position[2]],
+        frame.camera_pos,
+        frame.camera_target,
+        frame.camera_fov,
+        frame.width,
+        frame.height,
+    ) else {
+        return;
+    };
+    let base_rad = ev
+        .layer
+        .radius_bottom
+        .or(ev.layer.radius)
+        .unwrap_or_else(|| ev.layer.width.map(|w| w * 0.35).unwrap_or(85.0));
+    let height_above = (ev.position[1] - ground_y).max(0.0);
+    let shadow_scale = (1.0 - height_above / 520.0).max(0.35);
+    let persp = (frame.height as f64 * 0.95) / gz.max(120.0);
+    let rx = (base_rad * 1.15 * ev.scale[0].max(ev.scale[2]) * persp * shadow_scale).max(10.0);
+    let ry = (rx * 0.3).max(4.0);
+    let rx_i = rx.ceil() as i32;
+    let ry_i = ry.ceil() as i32;
+    for dy in -ry_i..=ry_i {
+        for dx in -rx_i..=rx_i {
+            let d2 = ((dx as f64) * (dx as f64)) / (rx * rx)
+                + ((dy as f64) * (dy as f64)) / (ry * ry);
+            if d2 <= 1.0 {
+                let alpha = (255.0 * (1.0 - d2) * 0.52 * shadow_scale * ev.opacity) as u8;
+                blend_pixel(
+                    buf,
+                    frame.width,
+                    frame.height,
+                    gx.round() as i32 + dx,
+                    gy_s.round() as i32 + dy,
+                    [0, 0, 0, alpha],
+                );
+            }
         }
     }
 }
@@ -355,10 +642,7 @@ fn rasterize_3d_layer(
     frame: &EvaluatedFrameState,
     ev: &EvaluatedLayerState,
 ) {
-    let mesh_type = ev.layer.mesh_type.as_deref().unwrap_or("icosahedron");
-    let radius = ev.layer.radius.unwrap_or(120.0);
-    let segments = ev.layer.segments.unwrap_or(24);
-    let (verts, tris) = build_mesh_triangles(mesh_type, radius, segments);
+    let (verts, tris, vcols) = build_mesh_triangles(&ev.layer);
 
     let mat = ev.layer.material.as_ref();
     let base_rgba = parse_hex_rgba(mat.map(|m| m.color.as_str()).unwrap_or("#E2E4E9"), ev.opacity);
@@ -366,6 +650,10 @@ fn rasterize_3d_layer(
     let roughness = mat.map(|m| m.roughness).unwrap_or(0.35);
     let emissive = mat.and_then(|m| m.emissive_intensity).unwrap_or(0.0);
     let is_wire = mat.map(|m| m.wireframe).unwrap_or(false);
+
+    let fog = &frame.environment.fog;
+    let fog_rgba = parse_hex_rgba(&fog.color, 1.0);
+    let fog_span = (fog.far - fog.near).max(1.0);
 
     let key_light = frame
         .lights
@@ -382,7 +670,7 @@ fn rasterize_3d_layer(
 
     let world_verts: Vec<Vec3> = verts
         .iter()
-        .map(|v| transform_trs(*v, ev.position, ev.rotation, ev.scale))
+        .map(|v| transform_point_mat4(&ev.world_matrix, *v))
         .collect();
     let proj_verts: Vec<Option<(f64, f64, f64)>> = world_verts
         .iter()
@@ -442,10 +730,35 @@ fn rasterize_3d_layer(
         let spec = dot(n, half_v).max(0.0).powf(shininess) * (0.2 + metalness * 0.85);
         let shade = amb_int + ndotl * key_int * (1.0 - metalness * 0.4);
 
+        let (ar, ag, ab) = if let Some(cols) = vcols.as_ref() {
+            let c0 = cols.get(tri[0]).copied().unwrap_or(base_rgba);
+            let c1 = cols.get(tri[1]).copied().unwrap_or(base_rgba);
+            let c2 = cols.get(tri[2]).copied().unwrap_or(base_rgba);
+            (
+                ((c0[0] as f64) + (c1[0] as f64) + (c2[0] as f64)) / 3.0,
+                ((c0[1] as f64) + (c1[1] as f64) + (c2[1] as f64)) / 3.0,
+                ((c0[2] as f64) + (c1[2] as f64) + (c2[2] as f64)) / 3.0,
+            )
+        } else {
+            (base_rgba[0] as f64, base_rgba[1] as f64, base_rgba[2] as f64)
+        };
+
+        let mut r = ar * shade + 240.0 * spec;
+        let mut g = ag * shade + 240.0 * spec;
+        let mut b = ab * shade + 240.0 * spec;
+
+        if fog.enabled {
+            let view_z = (p0.2 + p1.2 + p2.2) / 3.0;
+            let fog_factor = ((view_z - fog.near) / fog_span).clamp(0.0, 1.0);
+            r += ((fog_rgba[0] as f64) - r) * fog_factor;
+            g += ((fog_rgba[1] as f64) - g) * fog_factor;
+            b += ((fog_rgba[2] as f64) - b) * fog_factor;
+        }
+
         let col = [
-            ((base_rgba[0] as f64) * shade + 240.0 * spec).clamp(0.0, 255.0) as u8,
-            ((base_rgba[1] as f64) * shade + 240.0 * spec).clamp(0.0, 255.0) as u8,
-            ((base_rgba[2] as f64) * shade + 240.0 * spec).clamp(0.0, 255.0) as u8,
+            r.clamp(0.0, 255.0) as u8,
+            g.clamp(0.0, 255.0) as u8,
+            b.clamp(0.0, 255.0) as u8,
             base_rgba[3],
         ];
         rasterize_triangle_z(buf, z_buf, frame.width, frame.height, p0, p1, p2, col);
@@ -648,20 +961,141 @@ fn rasterize_27d_stickman(buf: &mut [u8], frame: &EvaluatedFrameState, ev: &Eval
     }
 }
 
+fn apply_bloom_software(
+    buf: &mut [u8],
+    w: u32,
+    h: u32,
+    threshold: f64,
+    intensity: f64,
+) {
+    let dw = ((w / 4).max(16)) as usize;
+    let dh = ((h / 4).max(16)) as usize;
+    let mut bright = vec![0.0_f64; dw * dh * 3];
+    let thresh255 = (threshold * 255.0).clamp(10.0, 254.0);
+
+    for dy in 0..dh {
+        let sy = ((((dy as f64) + 0.5) * (h as f64 / dh as f64)) as usize).min((h - 1) as usize);
+        for dx in 0..dw {
+            let sx =
+                ((((dx as f64) + 0.5) * (w as f64 / dw as f64)) as usize).min((w - 1) as usize);
+            let si = (sy * (w as usize) + sx) * 4;
+            let r = buf[si] as f64;
+            let g = buf[si + 1] as f64;
+            let b = buf[si + 2] as f64;
+            let lum = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+            if lum > thresh255 {
+                let gain = (lum - thresh255) / (255.0 - thresh255).max(1.0);
+                let di = (dy * dw + dx) * 3;
+                bright[di] = r * gain;
+                bright[di + 1] = g * gain;
+                bright[di + 2] = b * gain;
+            }
+        }
+    }
+
+    let mut tmp = vec![0.0_f64; bright.len()];
+    let rad: i32 = 3;
+    let span = (rad * 2 + 1) as f64;
+    for y in 0..dh {
+        for x in 0..dw {
+            let (mut r, mut g, mut b) = (0.0, 0.0, 0.0);
+            for k in -rad..=rad {
+                let sx = (x as i32 + k).clamp(0, (dw - 1) as i32) as usize;
+                let si = (y * dw + sx) * 3;
+                r += bright[si];
+                g += bright[si + 1];
+                b += bright[si + 2];
+            }
+            let di = (y * dw + x) * 3;
+            tmp[di] = r / span;
+            tmp[di + 1] = g / span;
+            tmp[di + 2] = b / span;
+        }
+    }
+    for y in 0..dh {
+        for x in 0..dw {
+            let (mut r, mut g, mut b) = (0.0, 0.0, 0.0);
+            for k in -rad..=rad {
+                let sy = (y as i32 + k).clamp(0, (dh - 1) as i32) as usize;
+                let si = (sy * dw + x) * 3;
+                r += tmp[si];
+                g += tmp[si + 1];
+                b += tmp[si + 2];
+            }
+            let di = (y * dw + x) * 3;
+            bright[di] = r / span;
+            bright[di + 1] = g / span;
+            bright[di + 2] = b / span;
+        }
+    }
+
+    let scale_int = intensity.clamp(0.0, 1.5);
+    for y in 0..(h as usize) {
+        let fy = (y as f64 / h as f64) * ((dh - 1) as f64);
+        let y0 = fy.floor() as usize;
+        let y1 = (y0 + 1).min(dh - 1);
+        let ty = fy - (y0 as f64);
+        for x in 0..(w as usize) {
+            let fx = (x as f64 / w as f64) * ((dw - 1) as f64);
+            let x0 = fx.floor() as usize;
+            let x1 = (x0 + 1).min(dw - 1);
+            let tx = fx - (x0 as f64);
+            let i00 = (y0 * dw + x0) * 3;
+            let i10 = (y0 * dw + x1) * 3;
+            let i01 = (y1 * dw + x0) * 3;
+            let i11 = (y1 * dw + x1) * 3;
+            let br = (bright[i00] * (1.0 - tx) + bright[i10] * tx) * (1.0 - ty)
+                + (bright[i01] * (1.0 - tx) + bright[i11] * tx) * ty;
+            let bg = (bright[i00 + 1] * (1.0 - tx) + bright[i10 + 1] * tx) * (1.0 - ty)
+                + (bright[i01 + 1] * (1.0 - tx) + bright[i11 + 1] * tx) * ty;
+            let bb = (bright[i00 + 2] * (1.0 - tx) + bright[i10 + 2] * tx) * (1.0 - ty)
+                + (bright[i01 + 2] * (1.0 - tx) + bright[i11 + 2] * tx) * ty;
+            let oi = (y * (w as usize) + x) * 4;
+            buf[oi] = ((buf[oi] as f64) + br * scale_int).clamp(0.0, 255.0) as u8;
+            buf[oi + 1] = ((buf[oi + 1] as f64) + bg * scale_int).clamp(0.0, 255.0) as u8;
+            buf[oi + 2] = ((buf[oi + 2] as f64) + bb * scale_int).clamp(0.0, 255.0) as u8;
+        }
+    }
+}
+
 /// Deterministic Tier-3 CPU RGBA software rasterizer for headless servers and Android Termux ARM64.
 pub fn render_frame_rgba_software(frame: &EvaluatedFrameState) -> Vec<u8> {
     let pixel_count = (frame.width as usize) * (frame.height as usize);
     let mut buf = vec![0u8; pixel_count * 4];
     let mut z_buf = vec![f64::INFINITY; pixel_count];
 
-    let bg = parse_hex_rgba(&frame.background_color, 1.0);
-    for chunk in buf.chunks_exact_mut(4) {
-        chunk.copy_from_slice(&bg);
+    let sky_top = parse_hex_rgba(&frame.environment.sky_top_color, 1.0);
+    let sky_bot = parse_hex_rgba(&frame.environment.sky_bottom_color, 1.0);
+    for y in 0..frame.height {
+        let t = if frame.height > 1 {
+            (y as f64) / ((frame.height - 1) as f64)
+        } else {
+            0.0
+        };
+        let row_col = [
+            ((sky_top[0] as f64) + ((sky_bot[0] as f64) - (sky_top[0] as f64)) * t).round() as u8,
+            ((sky_top[1] as f64) + ((sky_bot[1] as f64) - (sky_top[1] as f64)) * t).round() as u8,
+            ((sky_top[2] as f64) + ((sky_bot[2] as f64) - (sky_top[2] as f64)) * t).round() as u8,
+            255,
+        ];
+        let row_start = (y as usize) * (frame.width as usize) * 4;
+        for x in 0..(frame.width as usize) {
+            let idx = row_start + x * 4;
+            buf[idx..idx + 4].copy_from_slice(&row_col);
+        }
     }
 
     for ev in &frame.layers {
         match ev.kind.as_str() {
-            "3d" => rasterize_3d_layer(&mut buf, &mut z_buf, frame, ev),
+            "3d" => {
+                draw_3d_ground_shadow(
+                    &mut buf,
+                    frame,
+                    ev,
+                    ev.layer.ground_y.unwrap_or(-160.0),
+                );
+                rasterize_3d_layer(&mut buf, &mut z_buf, frame, ev);
+            }
             "2.7d" => rasterize_27d_stickman(&mut buf, frame, ev),
             "2.5d" => {
                 let hw = ev.layer.width.unwrap_or(400.0) * ev.scale[0] * 0.5;
@@ -674,7 +1108,7 @@ pub fn render_frame_rgba_software(frame: &EvaluatedFrameState) -> Vec<u8> {
                 ];
                 let mut screen_pts = Vec::with_capacity(4);
                 for lc in local_corners {
-                    let wp = transform_trs(lc, ev.position, ev.rotation, [1.0, 1.0, 1.0]);
+                    let wp = transform_point_mat4(&ev.world_matrix, lc);
                     if let Some(sp) = project_point(
                         wp,
                         frame.camera_pos,
@@ -944,6 +1378,16 @@ pub fn render_frame_rgba_software(frame: &EvaluatedFrameState) -> Vec<u8> {
             }
             _ => {}
         }
+    }
+
+    if frame.environment.bloom.enabled && frame.environment.bloom.intensity > 0.01 {
+        apply_bloom_software(
+            &mut buf,
+            frame.width,
+            frame.height,
+            frame.environment.bloom.threshold,
+            frame.environment.bloom.intensity,
+        );
     }
 
     if let Some(cap) = frame.active_caption.as_ref() {

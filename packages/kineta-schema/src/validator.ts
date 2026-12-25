@@ -27,6 +27,128 @@ const VALID_PARTICLE_PRESETS = new Set([
 const VALID_RIG_MODES = new Set(['free', 'orbit', 'followLayer', 'dollyZoom']);
 const VALID_JOINT_TYPES = new Set(['spring', 'hinge', 'pendulum', 'gear', 'piston']);
 const VALID_CAPTION_STYLES = new Set(['word-pop-stroke', 'subtitle-rail', 'editorial-box']);
+const VALID_MESH_TYPES = new Set([
+  'icosahedron',
+  'octahedron',
+  'torusKnot',
+  'torus',
+  'cube',
+  'sphere',
+  'prismGrid',
+  'cylinder',
+  'cone',
+  'capsule',
+  'plane',
+  'customMesh',
+  'gltf',
+]);
+
+function isHexColor(value: unknown): boolean {
+  return typeof value === 'string' && /^#([0-9a-fA-F]{6}|[0-9a-fA-F]{8})$/.test(value);
+}
+
+function validateEnvironment(
+  env: unknown,
+  path: string,
+  issues: ValidationIssue[]
+): void {
+  if (env === undefined) return;
+  if (!isRecord(env)) {
+    issues.push({
+      path,
+      severity: 'error',
+      message: 'environment must be an object.',
+      suggestion: 'Set "environment": { "skyTopColor": "#0E131D", "skyBottomColor": "#181B20" }.',
+    });
+    return;
+  }
+  if (env.skyTopColor !== undefined && !isHexColor(env.skyTopColor)) {
+    issues.push({
+      path: `${path}.skyTopColor`,
+      severity: 'error',
+      message: 'environment.skyTopColor must be a 6- or 8-digit hex color.',
+      suggestion: 'Set "skyTopColor": "#0E141E".',
+    });
+  }
+  if (env.skyBottomColor !== undefined && !isHexColor(env.skyBottomColor)) {
+    issues.push({
+      path: `${path}.skyBottomColor`,
+      severity: 'error',
+      message: 'environment.skyBottomColor must be a 6- or 8-digit hex color.',
+      suggestion: 'Set "skyBottomColor": "#181B20".',
+    });
+  }
+  if (env.fog !== undefined) {
+    if (!isRecord(env.fog)) {
+      issues.push({
+        path: `${path}.fog`,
+        severity: 'error',
+        message: 'environment.fog must be an object.',
+        suggestion: 'Set "fog": { "enabled": true, "color": "#181B20", "near": 400, "far": 1800 }.',
+      });
+    } else {
+      if (typeof env.fog.enabled !== 'boolean') {
+        issues.push({
+          path: `${path}.fog.enabled`,
+          severity: 'error',
+          message: 'environment.fog.enabled must be a boolean.',
+          suggestion: 'Set "enabled": true.',
+        });
+      }
+      if (!isHexColor(env.fog.color)) {
+        issues.push({
+          path: `${path}.fog.color`,
+          severity: 'error',
+          message: 'environment.fog.color must be a hex color string.',
+          suggestion: 'Set "color": "#181B20".',
+        });
+      }
+      if (!isFiniteNum(env.fog.near) || !isFiniteNum(env.fog.far) || env.fog.far <= env.fog.near) {
+        issues.push({
+          path: `${path}.fog.far`,
+          severity: 'error',
+          message: 'environment.fog.far must be strictly greater than environment.fog.near.',
+          suggestion: 'Set near < far, e.g. near: 400, far: 1800.',
+        });
+      }
+    }
+  }
+  if (env.bloom !== undefined) {
+    if (!isRecord(env.bloom)) {
+      issues.push({
+        path: `${path}.bloom`,
+        severity: 'error',
+        message: 'environment.bloom must be an object.',
+        suggestion: 'Set "bloom": { "enabled": true, "threshold": 0.72, "intensity": 0.5 }.',
+      });
+    } else {
+      if (typeof env.bloom.enabled !== 'boolean') {
+        issues.push({
+          path: `${path}.bloom.enabled`,
+          severity: 'error',
+          message: 'environment.bloom.enabled must be a boolean.',
+          suggestion: 'Set "enabled": true.',
+        });
+      }
+      if (!isFiniteNum(env.bloom.threshold) || env.bloom.threshold < 0 || env.bloom.threshold > 1) {
+        issues.push({
+          path: `${path}.bloom.threshold`,
+          severity: 'error',
+          message: 'environment.bloom.threshold must be between 0 and 1.',
+          suggestion: 'Set "threshold": 0.72.',
+        });
+      }
+      if (!isFiniteNum(env.bloom.intensity) || env.bloom.intensity < 0) {
+        issues.push({
+          path: `${path}.bloom.intensity`,
+          severity: 'error',
+          message: 'environment.bloom.intensity must be >= 0.',
+          suggestion: 'Set "intensity": 0.45.',
+        });
+      }
+    }
+  }
+}
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -373,6 +495,7 @@ export function validateKinetaProject(input: unknown): ValidationResult {
     }
   }
 
+  validateEnvironment(input.environment, 'environment', issues);
   validateCamera(input.camera, 'camera', issues);
 
   if (input.physics !== undefined) {
@@ -588,6 +711,7 @@ export function validateKinetaProject(input: unknown): ValidationResult {
           suggestion: 'Ensure startSec >= 0 and endSec > startSec.',
         });
       }
+      validateEnvironment(scene.environment, `${sPath}.environment`, issues);
       if (scene.camera !== undefined) {
         validateCamera(scene.camera, `${sPath}.camera`, issues);
       }
@@ -602,6 +726,7 @@ export function validateKinetaProject(input: unknown): ValidationResult {
       }
 
       const seenIds = new Set<string>();
+      const parentById = new Map<string, { parentId: string; path: string }>();
       scene.layers.forEach((layer, lIdx) => {
         const lPath = `${sPath}.layers[${lIdx}]`;
         if (!isRecord(layer)) {
@@ -630,6 +755,25 @@ export function validateKinetaProject(input: unknown): ValidationResult {
           });
         } else {
           seenIds.add(layer.id);
+          if (layer.parentId !== undefined) {
+            if (typeof layer.parentId !== 'string' || !layer.parentId.trim()) {
+              issues.push({
+                path: `${lPath}.parentId`,
+                severity: 'error',
+                message: 'Layer parentId must be a non-empty string when provided.',
+                suggestion: 'Reference an existing layer id in the same scene.',
+              });
+            } else if (layer.parentId === layer.id) {
+              issues.push({
+                path: `${lPath}.parentId`,
+                severity: 'error',
+                message: `Layer "${layer.id}" cannot reference itself as parentId.`,
+                suggestion: 'Remove self-reference or assign a distinct parent layer id.',
+              });
+            } else {
+              parentById.set(layer.id, { parentId: layer.parentId, path: `${lPath}.parentId` });
+            }
+          }
         }
 
         if (!['2d', '2.5d', '2.7d', '3d', 'particles'].includes(String(layer.kind))) {
@@ -748,14 +892,77 @@ export function validateKinetaProject(input: unknown): ValidationResult {
         }
 
         if (layer.kind === '3d') {
-          if (!['icosahedron', 'octahedron', 'torusKnot', 'torus', 'cube', 'sphere', 'prismGrid', 'gltf'].includes(String(layer.meshType))) {
+          const mt = String(layer.meshType);
+          if (!VALID_MESH_TYPES.has(mt)) {
             issues.push({
               path: `${lPath}.meshType`,
               severity: 'error',
-              message: `Unsupported 3D meshType "${String(layer.meshType)}".`,
-              suggestion: 'Use "icosahedron", "octahedron", "torus", "torusKnot", "cube", "sphere", or "prismGrid".',
+              message: `Unsupported 3D meshType "${mt}".`,
+              suggestion: `Use one of: ${Array.from(VALID_MESH_TYPES).join(', ')}.`,
             });
+          } else if (mt === 'customMesh') {
+            if (!Array.isArray(layer.vertices) || layer.vertices.length < 3) {
+              issues.push({
+                path: `${lPath}.vertices`,
+                severity: 'error',
+                message: 'customMesh requires a "vertices" array of at least 3 [x, y, z] positions.',
+                suggestion: 'Provide "vertices": [[0, 60, 0], [-40, 0, 40], ...].',
+              });
+            } else {
+              const badIdx = layer.vertices.findIndex((v) => !isVec3(v));
+              if (badIdx >= 0) {
+                issues.push({
+                  path: `${lPath}.vertices[${badIdx}]`,
+                  severity: 'error',
+                  message: 'Every customMesh vertex must be a finite [x, y, z] tuple.',
+                  suggestion: 'Ensure each vertex has 3 finite numbers.',
+                });
+              }
+            }
+            if (!Array.isArray(layer.indices) || layer.indices.length < 3 || layer.indices.length % 3 !== 0) {
+              issues.push({
+                path: `${lPath}.indices`,
+                severity: 'error',
+                message: 'customMesh requires a triangle "indices" array whose length is a positive multiple of 3.',
+                suggestion: 'Provide triangle index triplets referencing vertices.',
+              });
+            } else if (Array.isArray(layer.vertices)) {
+              const vertCount = layer.vertices.length;
+              const badTri = layer.indices.findIndex(
+                (vi) => typeof vi !== 'number' || !Number.isInteger(vi) || vi < 0 || vi >= vertCount
+              );
+              if (badTri >= 0) {
+                issues.push({
+                  path: `${lPath}.indices[${badTri}]`,
+                  severity: 'error',
+                  message: `customMesh index at position ${badTri} is out of bounds for ${vertCount} vertices.`,
+                  suggestion: 'Ensure all indices are integers in [0, vertices.length - 1].',
+                });
+              }
+            }
+          } else if (mt === 'gltf') {
+            const hasEmbedded =
+              Array.isArray(layer.vertices) &&
+              layer.vertices.length >= 3 &&
+              Array.isArray(layer.indices) &&
+              layer.indices.length >= 3;
+            if (!hasEmbedded && (typeof layer.gltfUrl !== 'string' || !layer.gltfUrl.trim())) {
+              issues.push({
+                path: `${lPath}.meshType`,
+                severity: 'error',
+                message: 'meshType "gltf" requires either a valid gltfUrl or embedded custom vertices/indices.',
+                suggestion: 'Provide "vertices" and "indices" with meshType "customMesh", or set "gltfUrl".',
+              });
+            } else if (!hasEmbedded) {
+              issues.push({
+                path: `${lPath}.gltfUrl`,
+                severity: 'warning',
+                message: `External glTF "${String(layer.gltfUrl)}" has no embedded vertices/indices; headless/CPU fallback cannot fetch external meshes offline.`,
+                suggestion: 'Embed geometry using meshType "customMesh" with vertices/indices for 100% offline determinism.',
+              });
+            }
           }
+
           if (!isRecord(layer.material)) {
             issues.push({
               path: `${lPath}.material`,
@@ -811,6 +1018,34 @@ export function validateKinetaProject(input: unknown): ValidationResult {
 
         validateKeyframes(layer.keyframes, `${lPath}.keyframes`, issues);
       });
+
+      // Validate parentId existence & cycle-free DAG after all scene layers are indexed
+      for (const [childId, info] of parentById.entries()) {
+        if (!seenIds.has(info.parentId)) {
+          issues.push({
+            path: info.path,
+            severity: 'error',
+            message: `Unknown parentId "${info.parentId}" referenced by layer "${childId}".`,
+            suggestion: 'Ensure parentId matches the id of another layer in the same scene.',
+          });
+          continue;
+        }
+        const visited = new Set<string>([childId]);
+        let cursor: string | undefined = info.parentId;
+        while (cursor) {
+          if (visited.has(cursor)) {
+            issues.push({
+              path: info.path,
+              severity: 'error',
+              message: `Circular parentId hierarchy detected involving layer "${cursor}".`,
+              suggestion: 'Break the parentId cycle so the scene transform hierarchy forms a DAG.',
+            });
+            break;
+          }
+          visited.add(cursor);
+          cursor = parentById.get(cursor)?.parentId;
+        }
+      }
     });
   }
 

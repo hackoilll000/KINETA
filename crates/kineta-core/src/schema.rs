@@ -191,12 +191,48 @@ pub struct RigidBodyConfig {
     #[serde(rename = "bodyType")]
     pub body_type: String,
     pub mass: f64,
+    pub collider: Option<String>,
     pub velocity: Option<Vec3>,
     #[serde(rename = "angularVelocity")]
     pub angular_velocity: Option<Vec3>,
     pub restitution: Option<f64>,
     pub friction: Option<f64>,
     pub radius: Option<f64>,
+    #[serde(rename = "halfExtents")]
+    pub half_extents: Option<Vec3>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(untagged)]
+pub enum JointAxis {
+    Named(String),
+    Vector(Vec3),
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct PhysicsJointConfig {
+    pub id: Option<String>,
+    #[serde(rename = "type")]
+    pub joint_type: String,
+    #[serde(rename = "bodyA")]
+    pub body_a: String,
+    #[serde(rename = "bodyB")]
+    pub body_b: Option<String>,
+    pub anchor: Option<Vec3>,
+    pub pivot: Option<Vec3>,
+    pub axis: Option<JointAxis>,
+    #[serde(rename = "restLength")]
+    pub rest_length: Option<f64>,
+    pub length: Option<f64>,
+    pub stiffness: Option<f64>,
+    pub damping: Option<f64>,
+    pub ratio: Option<f64>,
+    #[serde(rename = "angularMotorSpeed")]
+    pub angular_motor_speed: Option<f64>,
+    pub stroke: Option<f64>,
+    #[serde(rename = "frequencyHz")]
+    pub frequency_hz: Option<f64>,
+    pub phase: Option<f64>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -209,6 +245,40 @@ pub struct PhysicsWorldConfig {
     #[serde(rename = "floorY")]
     pub floor_y: Option<f64>,
     pub restitution: Option<f64>,
+    pub seed: Option<i64>,
+    pub joints: Option<Vec<PhysicsJointConfig>>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct HeightNoiseConfig {
+    pub amplitude: f64,
+    pub frequency: f64,
+    pub seed: i64,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct FogConfig {
+    pub enabled: bool,
+    pub color: String,
+    pub near: f64,
+    pub far: f64,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct BloomConfig {
+    pub enabled: bool,
+    pub threshold: f64,
+    pub intensity: f64,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct EnvironmentConfig {
+    #[serde(rename = "skyTopColor")]
+    pub sky_top_color: Option<String>,
+    #[serde(rename = "skyBottomColor")]
+    pub sky_bottom_color: Option<String>,
+    pub fog: Option<FogConfig>,
+    pub bloom: Option<BloomConfig>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -253,6 +323,8 @@ pub struct Layer {
     pub id: String,
     pub name: String,
     pub kind: String,
+    #[serde(rename = "parentId")]
+    pub parent_id: Option<String>,
     #[serde(rename = "startSec")]
     pub start_sec: f64,
     #[serde(rename = "endSec")]
@@ -268,7 +340,24 @@ pub struct Layer {
     #[serde(rename = "meshType")]
     pub mesh_type: Option<String>,
     pub radius: Option<f64>,
+    #[serde(rename = "radiusTop")]
+    pub radius_top: Option<f64>,
+    #[serde(rename = "radiusBottom")]
+    pub radius_bottom: Option<f64>,
+    #[serde(rename = "radialSegments")]
+    pub radial_segments: Option<u32>,
     pub segments: Option<u32>,
+    pub depth: Option<f64>,
+    #[serde(rename = "subdivisionsX")]
+    pub subdivisions_x: Option<u32>,
+    #[serde(rename = "subdivisionsZ")]
+    pub subdivisions_z: Option<u32>,
+    #[serde(rename = "heightNoise")]
+    pub height_noise: Option<HeightNoiseConfig>,
+    pub vertices: Option<Vec<Vec3>>,
+    pub indices: Option<Vec<usize>>,
+    #[serde(rename = "vertexColors")]
+    pub vertex_colors: Option<Vec<String>>,
     pub material: Option<Material3D>,
     pub width: Option<f64>,
     pub height: Option<f64>,
@@ -316,6 +405,7 @@ pub struct Scene {
     pub end_sec: f64,
     #[serde(rename = "backgroundColor")]
     pub background_color: Option<String>,
+    pub environment: Option<EnvironmentConfig>,
     pub camera: Option<CameraRig>,
     pub lights: Option<Vec<LightRig>>,
     pub layers: Vec<Layer>,
@@ -347,6 +437,7 @@ pub struct KinetaProject {
     pub canvas: CanvasConfig,
     pub camera: CameraRig,
     pub lights: Vec<LightRig>,
+    pub environment: Option<EnvironmentConfig>,
     pub physics: Option<PhysicsWorldConfig>,
     pub audio: Option<Vec<AudioTrack>>,
     #[serde(rename = "audioTracks")]
@@ -365,6 +456,7 @@ pub struct EvaluatedLayerState {
     pub position: Vec3,
     pub rotation: Vec3,
     pub scale: Vec3,
+    pub world_matrix: [f64; 16],
     pub opacity: f64,
     pub camera_distance: f64,
     pub layer: Layer,
@@ -380,12 +472,21 @@ pub struct EvaluatedCaptionLine {
 }
 
 #[derive(Debug, Clone)]
+pub struct EvaluatedEnvironmentState {
+    pub sky_top_color: String,
+    pub sky_bottom_color: String,
+    pub fog: FogConfig,
+    pub bloom: BloomConfig,
+}
+
+#[derive(Debug, Clone)]
 pub struct EvaluatedFrameState {
     pub frame_index: u32,
     pub time_sec: f64,
     pub width: u32,
     pub height: u32,
     pub background_color: String,
+    pub environment: EvaluatedEnvironmentState,
     pub camera_pos: Vec3,
     pub camera_target: Vec3,
     pub camera_fov: f64,
@@ -422,6 +523,7 @@ pub fn validate_project(project: &KinetaProject) -> Vec<String> {
             ));
         }
         let mut seen = HashSet::new();
+        let mut parent_map: HashMap<String, (String, usize)> = HashMap::new();
         for (l_idx, layer) in scene.layers.iter().enumerate() {
             if !seen.insert(layer.id.clone()) {
                 errors.push(format!(
@@ -437,6 +539,77 @@ pub fn validate_project(project: &KinetaProject) -> Vec<String> {
                     "scenes[{}].layers[{}].kind: unsupported kind \"{}\"",
                     s_idx, l_idx, layer.kind
                 ));
+            }
+            if let Some(pid) = layer.parent_id.as_deref() {
+                if pid == layer.id {
+                    errors.push(format!(
+                        "scenes[{}].layers[{}].parentId: layer cannot parent itself",
+                        s_idx, l_idx
+                    ));
+                } else {
+                    parent_map.insert(layer.id.clone(), (pid.to_string(), l_idx));
+                }
+            }
+            if layer.kind == "3d" {
+                let mt = layer.mesh_type.as_deref().unwrap_or("");
+                if !matches!(
+                    mt,
+                    "icosahedron"
+                        | "octahedron"
+                        | "torusKnot"
+                        | "torus"
+                        | "cube"
+                        | "sphere"
+                        | "prismGrid"
+                        | "cylinder"
+                        | "cone"
+                        | "capsule"
+                        | "plane"
+                        | "customMesh"
+                        | "gltf"
+                ) {
+                    errors.push(format!(
+                        "scenes[{}].layers[{}].meshType: unsupported meshType \"{}\"",
+                        s_idx, l_idx, mt
+                    ));
+                } else if mt == "customMesh" {
+                    let vlen = layer.vertices.as_ref().map(|v| v.len()).unwrap_or(0);
+                    let ilen = layer.indices.as_ref().map(|i| i.len()).unwrap_or(0);
+                    if vlen < 3 {
+                        errors.push(format!(
+                            "scenes[{}].layers[{}].vertices: customMesh requires at least 3 vertices",
+                            s_idx, l_idx
+                        ));
+                    }
+                    if ilen < 3 || ilen % 3 != 0 {
+                        errors.push(format!(
+                            "scenes[{}].layers[{}].indices: customMesh requires indices length divisible by 3",
+                            s_idx, l_idx
+                        ));
+                    }
+                }
+            }
+        }
+        for (cid, (pid, l_idx)) in &parent_map {
+            if !seen.contains(pid) {
+                errors.push(format!(
+                    "scenes[{}].layers[{}].parentId: unknown parentId \"{}\"",
+                    s_idx, l_idx, pid
+                ));
+                continue;
+            }
+            let mut visited = HashSet::new();
+            visited.insert(cid.as_str());
+            let mut cur = Some(pid.as_str());
+            while let Some(node) = cur {
+                if !visited.insert(node) {
+                    errors.push(format!(
+                        "scenes[{}].layers[{}].parentId: circular hierarchy detected at \"{}\"",
+                        s_idx, l_idx, node
+                    ));
+                    break;
+                }
+                cur = parent_map.get(node).map(|(p, _)| p.as_str());
             }
         }
     }
@@ -615,29 +788,570 @@ fn interpolate_f64(
     fallback
 }
 
+#[derive(Clone)]
 struct PhysicsBodySim {
+    id: String,
+    body_type: String,
+    mass: f64,
+    collider: String,
+    collider_radius: f64,
+    half_extents: Vec3,
+    restitution: f64,
+    friction: f64,
     position: Vec3,
     rotation: Vec3,
     velocity: Vec3,
     angular_velocity: Vec3,
-    radius: f64,
-    restitution: f64,
-    friction: f64,
-    body_type: String,
+    initial_position: Vec3,
+    initial_rotation: Vec3,
     start_sec: f64,
     end_sec: f64,
 }
 
-fn simulate_physics_bodies(
+fn axis_to_index(axis: Option<&JointAxis>) -> usize {
+    match axis {
+        Some(JointAxis::Named(s)) => match s.as_str() {
+            "x" => 0,
+            "y" => 1,
+            _ => 2,
+        },
+        Some(JointAxis::Vector(v)) => {
+            let ax = v[0].abs();
+            let ay = v[1].abs();
+            let az = v[2].abs();
+            if ax >= ay && ax >= az {
+                0
+            } else if ay >= ax && ay >= az {
+                1
+            } else {
+                2
+            }
+        }
+        None => 2,
+    }
+}
+
+fn normalize_vec3(v: Vec3) -> Vec3 {
+    let len = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+    let d = if len == 0.0 { 1.0 } else { len };
+    [v[0] / d, v[1] / d, v[2] / d]
+}
+
+fn apply_joints(
+    bodies: &mut HashMap<String, PhysicsBodySim>,
+    joints: &[PhysicsJointConfig],
+    sub_dt: f64,
+    sim_time_sec: f64,
+) {
+    for joint in joints {
+        if !bodies.contains_key(&joint.body_a) {
+            continue;
+        }
+        match joint.joint_type.as_str() {
+            "spring" => {
+                let b_state = joint
+                    .body_b
+                    .as_ref()
+                    .and_then(|id| bodies.get(id))
+                    .map(|b| (b.position, b.velocity, b.body_type.clone(), b.mass));
+                let a_snap = bodies[&joint.body_a].clone();
+                let anchor_pos = b_state
+                    .as_ref()
+                    .map(|b| b.0)
+                    .or(joint.anchor)
+                    .unwrap_or([
+                        a_snap.initial_position[0],
+                        a_snap.initial_position[1] + 200.0,
+                        a_snap.initial_position[2],
+                    ]);
+                let anchor_vel = b_state.as_ref().map(|b| b.1).unwrap_or([0.0, 0.0, 0.0]);
+
+                let dx = anchor_pos[0] - a_snap.position[0];
+                let dy = anchor_pos[1] - a_snap.position[1];
+                let dz = anchor_pos[2] - a_snap.position[2];
+                let raw_dist = (dx * dx + dy * dy + dz * dz).sqrt();
+                let dist = if raw_dist == 0.0 { 1e-5 } else { raw_dist };
+                let rest = joint.rest_length.unwrap_or(140.0);
+                let k = joint.stiffness.unwrap_or(24.0);
+                let damp = joint.damping.unwrap_or(1.8);
+
+                let nx = dx / dist;
+                let ny = dy / dist;
+                let nz = dz / dist;
+                let stretch = dist - rest;
+
+                let rvx = anchor_vel[0] - a_snap.velocity[0];
+                let rvy = anchor_vel[1] - a_snap.velocity[1];
+                let rvz = anchor_vel[2] - a_snap.velocity[2];
+                let rel_along = rvx * nx + rvy * ny + rvz * nz;
+                let force_mag = k * stretch + damp * rel_along;
+
+                if let Some(a) = bodies.get_mut(&joint.body_a) {
+                    if a.body_type == "dynamic" {
+                        let inv_m = 1.0 / a.mass;
+                        a.velocity[0] += nx * force_mag * inv_m * sub_dt;
+                        a.velocity[1] += ny * force_mag * inv_m * sub_dt;
+                        a.velocity[2] += nz * force_mag * inv_m * sub_dt;
+                    }
+                }
+                if let Some(b_id) = joint.body_b.as_ref() {
+                    if let Some(b) = bodies.get_mut(b_id) {
+                        if b.body_type == "dynamic" {
+                            let inv_m = 1.0 / b.mass;
+                            b.velocity[0] -= nx * force_mag * inv_m * sub_dt;
+                            b.velocity[1] -= ny * force_mag * inv_m * sub_dt;
+                            b.velocity[2] -= nz * force_mag * inv_m * sub_dt;
+                        }
+                    }
+                }
+            }
+            "pendulum" => {
+                if let Some(a) = bodies.get_mut(&joint.body_a) {
+                    let pivot = joint.pivot.unwrap_or([
+                        a.initial_position[0],
+                        a.initial_position[1] + 220.0,
+                        a.initial_position[2],
+                    ]);
+                    let dx = a.position[0] - pivot[0];
+                    let dy = a.position[1] - pivot[1];
+                    let dz = a.position[2] - pivot[2];
+                    let raw_len = (dx * dx + dy * dy + dz * dz).sqrt();
+                    let cur_len = if raw_len == 0.0 { 1e-5 } else { raw_len };
+                    let target_len = joint.length.unwrap_or_else(|| {
+                        let ix = a.initial_position[0] - pivot[0];
+                        let iy = a.initial_position[1] - pivot[1];
+                        let iz = a.initial_position[2] - pivot[2];
+                        (ix * ix + iy * iy + iz * iz).sqrt().max(20.0)
+                    });
+                    let nx = dx / cur_len;
+                    let ny = dy / cur_len;
+                    let nz = dz / cur_len;
+                    if a.body_type == "dynamic" {
+                        a.position[0] = pivot[0] + nx * target_len;
+                        a.position[1] = pivot[1] + ny * target_len;
+                        a.position[2] = pivot[2] + nz * target_len;
+                        let radial_vel = a.velocity[0] * nx + a.velocity[1] * ny + a.velocity[2] * nz;
+                        a.velocity[0] -= radial_vel * nx;
+                        a.velocity[1] -= radial_vel * ny;
+                        a.velocity[2] -= radial_vel * nz;
+                        let damp = (1.0 - joint.damping.unwrap_or(0.02) * sub_dt).max(0.0);
+                        a.velocity[0] *= damp;
+                        a.velocity[1] *= damp;
+                        a.velocity[2] *= damp;
+                    }
+                }
+            }
+            "hinge" => {
+                if let Some(a) = bodies.get_mut(&joint.body_a) {
+                    let axis_idx = axis_to_index(joint.axis.as_ref());
+                    let motor_deg = joint.angular_motor_speed.unwrap_or(45.0);
+                    a.angular_velocity[axis_idx] = motor_deg;
+                    a.rotation[axis_idx] += motor_deg * sub_dt;
+                    if let Some(pivot) = joint.pivot {
+                        let dx = a.initial_position[0] - pivot[0];
+                        let dy = a.initial_position[1] - pivot[1];
+                        let dz = a.initial_position[2] - pivot[2];
+                        let angle = (a.rotation[axis_idx] - a.initial_rotation[axis_idx]).to_radians();
+                        let (sa, ca) = angle.sin_cos();
+                        if axis_idx == 2 {
+                            a.position[0] = pivot[0] + dx * ca - dy * sa;
+                            a.position[1] = pivot[1] + dx * sa + dy * ca;
+                            a.position[2] = a.initial_position[2];
+                        } else if axis_idx == 1 {
+                            a.position[0] = pivot[0] + dx * ca + dz * sa;
+                            a.position[1] = a.initial_position[1];
+                            a.position[2] = pivot[2] - dx * sa + dz * ca;
+                        } else {
+                            a.position[0] = a.initial_position[0];
+                            a.position[1] = pivot[1] + dy * ca - dz * sa;
+                            a.position[2] = pivot[2] + dy * sa + dz * ca;
+                        }
+                    }
+                }
+            }
+            "gear" => {
+                let axis_idx = axis_to_index(joint.axis.as_ref());
+                let ratio = joint.ratio.unwrap_or(1.0);
+                let a_rot = bodies[&joint.body_a].rotation[axis_idx];
+                let a_init = bodies[&joint.body_a].initial_rotation[axis_idx];
+                let a_ang_vel = bodies[&joint.body_a].angular_velocity[axis_idx];
+                if let Some(b_id) = joint.body_b.as_ref() {
+                    if let Some(b) = bodies.get_mut(b_id) {
+                        let delta_a = a_rot - a_init;
+                        b.rotation[axis_idx] = b.initial_rotation[axis_idx] - delta_a * ratio;
+                        b.angular_velocity[axis_idx] = -a_ang_vel * ratio;
+                    }
+                }
+            }
+            "piston" => {
+                if let Some(a) = bodies.get_mut(&joint.body_a) {
+                    let raw_axis = match joint.axis.as_ref() {
+                        Some(JointAxis::Vector(v)) => *v,
+                        _ => [1.0, 0.0, 0.0],
+                    };
+                    let unit = normalize_vec3(raw_axis);
+                    let stroke = joint.stroke.unwrap_or(80.0);
+                    let freq = joint.frequency_hz.unwrap_or(1.0);
+                    let phase = joint.phase.unwrap_or(0.0);
+                    let omega = std::f64::consts::TAU * freq;
+                    let disp = (omega * sim_time_sec + phase).sin() * stroke;
+                    let speed = (omega * sim_time_sec + phase).cos() * stroke * omega;
+                    a.position[0] = a.initial_position[0] + unit[0] * disp;
+                    a.position[1] = a.initial_position[1] + unit[1] * disp;
+                    a.position[2] = a.initial_position[2] + unit[2] * disp;
+                    a.velocity[0] = unit[0] * speed;
+                    a.velocity[1] = unit[1] * speed;
+                    a.velocity[2] = unit[2] * speed;
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn step_physics_substep(
+    bodies: &mut HashMap<String, PhysicsBodySim>,
+    keys: &[String],
+    gravity: Vec3,
+    air_drag: f64,
+    floor_y: Option<f64>,
+    joints: &[PhysicsJointConfig],
+    sub_dt: f64,
+    sim_time_sec: f64,
+) {
+    // 1. External forces + velocity integration
+    for key in keys {
+        if let Some(b) = bodies.get_mut(key) {
+            if sim_time_sec < b.start_sec || sim_time_sec > b.end_sec {
+                continue;
+            }
+            if b.body_type == "dynamic" {
+                let drag = (1.0 - air_drag * sub_dt).max(0.0);
+                b.velocity[0] = (b.velocity[0] + gravity[0] * sub_dt) * drag;
+                b.velocity[1] = (b.velocity[1] + gravity[1] * sub_dt) * drag;
+                b.velocity[2] = (b.velocity[2] + gravity[2] * sub_dt) * drag;
+
+                b.position[0] += b.velocity[0] * sub_dt;
+                b.position[1] += b.velocity[1] * sub_dt;
+                b.position[2] += b.velocity[2] * sub_dt;
+
+                b.rotation[0] += b.angular_velocity[0] * sub_dt;
+                b.rotation[1] += b.angular_velocity[1] * sub_dt;
+                b.rotation[2] += b.angular_velocity[2] * sub_dt;
+            } else if b.body_type == "kinematic" {
+                b.position[0] += b.velocity[0] * sub_dt;
+                b.position[1] += b.velocity[1] * sub_dt;
+                b.position[2] += b.velocity[2] * sub_dt;
+
+                b.rotation[0] += b.angular_velocity[0] * sub_dt;
+                b.rotation[1] += b.angular_velocity[1] * sub_dt;
+                b.rotation[2] += b.angular_velocity[2] * sub_dt;
+            }
+        }
+    }
+
+    // 2. Constraint & mechanism joints
+    if !joints.is_empty() {
+        apply_joints(bodies, joints, sub_dt, sim_time_sec);
+    }
+
+    // 3. Floor plane & explicit plane-collider body resolution
+    if let Some(fy) = floor_y {
+        if fy.is_finite() {
+            for key in keys {
+                if let Some(b) = bodies.get_mut(key) {
+                    if b.body_type != "dynamic" || b.collider == "plane" {
+                        continue;
+                    }
+                    if sim_time_sec < b.start_sec || sim_time_sec > b.end_sec {
+                        continue;
+                    }
+                    let support_y = if b.collider == "box" {
+                        b.half_extents[1]
+                    } else {
+                        b.collider_radius
+                    };
+                    let min_y = fy + support_y;
+                    if b.position[1] < min_y {
+                        b.position[1] = min_y;
+                        if b.velocity[1] < 0.0 {
+                            let bounce = -b.velocity[1] * b.restitution;
+                            b.velocity[1] = if bounce.abs() < 6.0 { 0.0 } else { bounce };
+                        }
+                        let fr = (1.0 - b.friction * sub_dt * 6.0).max(0.0);
+                        b.velocity[0] *= fr;
+                        b.velocity[2] *= fr;
+                        b.angular_velocity[0] *= fr;
+                        b.angular_velocity[2] *= fr;
+                    }
+                }
+            }
+        }
+    }
+
+    for plane_key in keys {
+        let Some((plane_id, plane_y, plane_rest, plane_fric, p_start, p_end)) =
+            bodies.get(plane_key).and_then(|p| {
+                if p.collider == "plane" {
+                    Some((
+                        p.id.clone(),
+                        p.position[1],
+                        p.restitution,
+                        p.friction,
+                        p.start_sec,
+                        p.end_sec,
+                    ))
+                } else {
+                    None
+                }
+            })
+        else {
+            continue;
+        };
+        if sim_time_sec < p_start || sim_time_sec > p_end {
+            continue;
+        }
+        for key in keys {
+            if let Some(b) = bodies.get_mut(key) {
+                if b.id == plane_id || b.body_type != "dynamic" || b.collider == "plane" {
+                    continue;
+                }
+                if sim_time_sec < b.start_sec || sim_time_sec > b.end_sec {
+                    continue;
+                }
+                let support_y = if b.collider == "box" {
+                    b.half_extents[1]
+                } else {
+                    b.collider_radius
+                };
+                let min_y = plane_y + support_y;
+                if b.position[1] < min_y {
+                    b.position[1] = min_y;
+                    if b.velocity[1] < 0.0 {
+                        let e = b.restitution.min(plane_rest);
+                        let bounce = -b.velocity[1] * e;
+                        b.velocity[1] = if bounce.abs() < 6.0 { 0.0 } else { bounce };
+                    }
+                    let combined_fr = b.friction.max(plane_fric);
+                    let fr = (1.0 - combined_fr * sub_dt * 6.0).max(0.0);
+                    b.velocity[0] *= fr;
+                    b.velocity[2] *= fr;
+                    b.angular_velocity[0] *= fr;
+                    b.angular_velocity[2] *= fr;
+                }
+            }
+        }
+    }
+
+    // 4. Pairwise dynamic/static collision resolution (sphere-sphere, box-box AABB, sphere-box)
+    for i in 0..keys.len() {
+        for j in (i + 1)..keys.len() {
+            let a_snap = bodies[&keys[i]].clone();
+            let b_snap = bodies[&keys[j]].clone();
+            if sim_time_sec < a_snap.start_sec || sim_time_sec > a_snap.end_sec {
+                continue;
+            }
+            if sim_time_sec < b_snap.start_sec || sim_time_sec > b_snap.end_sec {
+                continue;
+            }
+            if a_snap.body_type != "dynamic" && b_snap.body_type != "dynamic" {
+                continue;
+            }
+            if a_snap.collider == "plane" || b_snap.collider == "plane" {
+                continue;
+            }
+
+            let mut nx = 0.0;
+            let mut ny = 0.0;
+            let mut nz = 0.0;
+            let mut overlap = 0.0;
+            let mut hit = false;
+
+            if a_snap.collider == "box" && b_snap.collider == "box" {
+                let dx = b_snap.position[0] - a_snap.position[0];
+                let dy = b_snap.position[1] - a_snap.position[1];
+                let dz = b_snap.position[2] - a_snap.position[2];
+                let ox = a_snap.half_extents[0] + b_snap.half_extents[0] - dx.abs();
+                let oy = a_snap.half_extents[1] + b_snap.half_extents[1] - dy.abs();
+                let oz = a_snap.half_extents[2] + b_snap.half_extents[2] - dz.abs();
+                if ox > 0.0 && oy > 0.0 && oz > 0.0 {
+                    hit = true;
+                    if oy <= ox && oy <= oz {
+                        ny = if dy >= 0.0 { 1.0 } else { -1.0 };
+                        overlap = oy;
+                    } else if ox <= oz {
+                        nx = if dx >= 0.0 { 1.0 } else { -1.0 };
+                        overlap = ox;
+                    } else {
+                        nz = if dz >= 0.0 { 1.0 } else { -1.0 };
+                        overlap = oz;
+                    }
+                }
+            } else if a_snap.collider == "box" || b_snap.collider == "box" {
+                let a_is_sphere = a_snap.collider != "box";
+                let (sph, box_b) = if a_is_sphere {
+                    (&a_snap, &b_snap)
+                } else {
+                    (&b_snap, &a_snap)
+                };
+                let cx = sph.position[0].clamp(
+                    box_b.position[0] - box_b.half_extents[0],
+                    box_b.position[0] + box_b.half_extents[0],
+                );
+                let cy = sph.position[1].clamp(
+                    box_b.position[1] - box_b.half_extents[1],
+                    box_b.position[1] + box_b.half_extents[1],
+                );
+                let cz = sph.position[2].clamp(
+                    box_b.position[2] - box_b.half_extents[2],
+                    box_b.position[2] + box_b.half_extents[2],
+                );
+                let sx = sph.position[0] - cx;
+                let sy = sph.position[1] - cy;
+                let sz = sph.position[2] - cz;
+                let dist_sq = sx * sx + sy * sy + sz * sz;
+                if dist_sq < sph.collider_radius * sph.collider_radius {
+                    hit = true;
+                    let (dir_x, dir_y, dir_z);
+                    if dist_sq > 1e-8 {
+                        let dist = dist_sq.sqrt();
+                        dir_x = sx / dist;
+                        dir_y = sy / dist;
+                        dir_z = sz / dist;
+                        overlap = sph.collider_radius - dist;
+                    } else {
+                        let px = box_b.half_extents[0] - (sph.position[0] - box_b.position[0]).abs();
+                        let py = box_b.half_extents[1] - (sph.position[1] - box_b.position[1]).abs();
+                        let pz = box_b.half_extents[2] - (sph.position[2] - box_b.position[2]).abs();
+                        if py <= px && py <= pz {
+                            dir_x = 0.0;
+                            dir_y = if sph.position[1] >= box_b.position[1] { 1.0 } else { -1.0 };
+                            dir_z = 0.0;
+                            overlap = sph.collider_radius + py;
+                        } else if px <= pz {
+                            dir_x = if sph.position[0] >= box_b.position[0] { 1.0 } else { -1.0 };
+                            dir_y = 0.0;
+                            dir_z = 0.0;
+                            overlap = sph.collider_radius + px;
+                        } else {
+                            dir_x = 0.0;
+                            dir_y = 0.0;
+                            dir_z = if sph.position[2] >= box_b.position[2] { 1.0 } else { -1.0 };
+                            overlap = sph.collider_radius + pz;
+                        }
+                    }
+                    if a_is_sphere {
+                        nx = -dir_x;
+                        ny = -dir_y;
+                        nz = -dir_z;
+                    } else {
+                        nx = dir_x;
+                        ny = dir_y;
+                        nz = dir_z;
+                    }
+                }
+            } else {
+                let dx = b_snap.position[0] - a_snap.position[0];
+                let dy = b_snap.position[1] - a_snap.position[1];
+                let dz = b_snap.position[2] - a_snap.position[2];
+                let min_dist = a_snap.collider_radius + b_snap.collider_radius;
+                let dist_sq = dx * dx + dy * dy + dz * dz;
+                if dist_sq < min_dist * min_dist && dist_sq >= 1e-8 {
+                    let dist = dist_sq.sqrt();
+                    nx = dx / dist;
+                    ny = dy / dist;
+                    nz = dz / dist;
+                    overlap = min_dist - dist;
+                    hit = true;
+                }
+            }
+
+            if !hit || overlap <= 0.0 {
+                continue;
+            }
+
+            let inv_mass_a = if a_snap.body_type == "dynamic" {
+                1.0 / a_snap.mass
+            } else {
+                0.0
+            };
+            let inv_mass_b = if b_snap.body_type == "dynamic" {
+                1.0 / b_snap.mass
+            } else {
+                0.0
+            };
+            let inv_mass_sum = inv_mass_a + inv_mass_b;
+            if inv_mass_sum <= 0.0 {
+                continue;
+            }
+
+            let mut a_pos = a_snap.position;
+            let mut b_pos = b_snap.position;
+            let mut a_vel = a_snap.velocity;
+            let mut b_vel = b_snap.velocity;
+
+            a_pos[0] -= nx * overlap * (inv_mass_a / inv_mass_sum);
+            a_pos[1] -= ny * overlap * (inv_mass_a / inv_mass_sum);
+            a_pos[2] -= nz * overlap * (inv_mass_a / inv_mass_sum);
+            b_pos[0] += nx * overlap * (inv_mass_b / inv_mass_sum);
+            b_pos[1] += ny * overlap * (inv_mass_b / inv_mass_sum);
+            b_pos[2] += nz * overlap * (inv_mass_b / inv_mass_sum);
+
+            let rvx = b_vel[0] - a_vel[0];
+            let rvy = b_vel[1] - a_vel[1];
+            let rvz = b_vel[2] - a_vel[2];
+            let vel_along_normal = rvx * nx + rvy * ny + rvz * nz;
+            if vel_along_normal <= 0.0 {
+                let e = a_snap.restitution.min(b_snap.restitution);
+                let j_imp = (-(1.0 + e) * vel_along_normal) / inv_mass_sum;
+                a_vel[0] -= j_imp * inv_mass_a * nx;
+                a_vel[1] -= j_imp * inv_mass_a * ny;
+                a_vel[2] -= j_imp * inv_mass_a * nz;
+                b_vel[0] += j_imp * inv_mass_b * nx;
+                b_vel[1] += j_imp * inv_mass_b * ny;
+                b_vel[2] += j_imp * inv_mass_b * nz;
+
+                let tx = rvx - vel_along_normal * nx;
+                let ty = rvy - vel_along_normal * ny;
+                let tz = rvz - vel_along_normal * nz;
+                let t_len = (tx * tx + ty * ty + tz * tz).sqrt();
+                if t_len > 1e-5 {
+                    let mu = a_snap.friction.min(b_snap.friction) * 0.35;
+                    let jt = (j_imp * mu).min(t_len / inv_mass_sum);
+                    let ux = tx / t_len;
+                    let uy = ty / t_len;
+                    let uz = tz / t_len;
+                    a_vel[0] += jt * inv_mass_a * ux;
+                    a_vel[1] += jt * inv_mass_a * uy;
+                    a_vel[2] += jt * inv_mass_a * uz;
+                    b_vel[0] -= jt * inv_mass_b * ux;
+                    b_vel[1] -= jt * inv_mass_b * uy;
+                    b_vel[2] -= jt * inv_mass_b * uz;
+                }
+            }
+
+            if let Some(a) = bodies.get_mut(&keys[i]) {
+                a.position = a_pos;
+                a.velocity = a_vel;
+            }
+            if let Some(b) = bodies.get_mut(&keys[j]) {
+                b.position = b_pos;
+                b.velocity = b_vel;
+            }
+        }
+    }
+}
+
+pub fn prebake_physics_timeline(
     project: &KinetaProject,
-    frame_index: u32,
-) -> HashMap<String, (Vec3, Vec3)> {
-    let mut out = HashMap::new();
+    total_frames: u32,
+) -> Vec<HashMap<String, (Vec3, Vec3)>> {
+    let count = total_frames.max(1) as usize;
     let Some(world) = project.physics.as_ref() else {
-        return out;
+        return vec![HashMap::new(); count];
     };
     if !world.enabled {
-        return out;
+        return vec![HashMap::new(); count];
     }
 
     let fps = project.canvas.fps.max(1.0);
@@ -646,92 +1360,205 @@ fn simulate_physics_bodies(
     let sub_dt = dt / (substeps as f64);
     let air_drag = world.air_drag.unwrap_or(0.04);
     let default_rest = world.restitution.unwrap_or(0.62);
+    let joints = world.joints.as_deref().unwrap_or(&[]);
 
-    let mut bodies: Vec<(String, PhysicsBodySim)> = Vec::new();
+    let mut bodies: HashMap<String, PhysicsBodySim> = HashMap::new();
     for scene in &project.scenes {
         for layer in &scene.layers {
             if layer.visible == Some(false) {
                 continue;
             }
+            if bodies.contains_key(&layer.id) {
+                continue;
+            }
             let Some(phys) = layer.physics.as_ref() else {
                 continue;
             };
-            let radius = phys.radius.unwrap_or_else(|| {
-                layer
-                    .radius
-                    .map(|r| r * layer.transform.scale[0].abs().max(0.1) * 0.72)
-                    .unwrap_or(48.0)
-            });
-            bodies.push((
+            let sx = layer.transform.scale[0].abs().max(0.1);
+            let sy = layer.transform.scale[1].abs().max(0.1);
+            let sz = layer.transform.scale[2].abs().max(0.1);
+            let scale_max = sx.max(sy).max(sz);
+
+            let half_extents = if let Some(he) = phys.half_extents {
+                [
+                    he[0].abs().max(1.0),
+                    he[1].abs().max(1.0),
+                    he[2].abs().max(1.0),
+                ]
+            } else if let (Some(w), Some(h)) = (layer.width, layer.height) {
+                let d = layer.depth.unwrap_or_else(|| w.min(h));
+                [
+                    (w * 0.5 * sx).max(1.0),
+                    (h * 0.5 * sy).max(1.0),
+                    (d * 0.5 * sz).max(1.0),
+                ]
+            } else if let Some(r) = layer.radius {
+                let rr = r * 0.72;
+                [
+                    (rr * sx).max(1.0),
+                    (rr * sy).max(1.0),
+                    (rr * sz).max(1.0),
+                ]
+            } else {
+                [48.0 * sx, 48.0 * sy, 48.0 * sz]
+            };
+
+            let mut collider_radius = phys.radius.unwrap_or(0.0);
+            if collider_radius <= 0.0 {
+                if phys.half_extents.is_some() {
+                    collider_radius = half_extents[0].max(half_extents[1]).max(half_extents[2]);
+                } else if let Some(r) = layer.radius {
+                    collider_radius = r * scale_max * 0.72;
+                } else if let (Some(w), Some(h)) = (layer.width, layer.height) {
+                    collider_radius = w.min(h) * scale_max * 0.5;
+                } else {
+                    collider_radius = 48.0 * scale_max;
+                }
+            }
+
+            bodies.insert(
                 layer.id.clone(),
                 PhysicsBodySim {
+                    id: layer.id.clone(),
+                    body_type: phys.body_type.clone(),
+                    mass: phys.mass.max(0.05),
+                    collider: phys
+                        .collider
+                        .clone()
+                        .unwrap_or_else(|| "sphere".to_string()),
+                    collider_radius,
+                    half_extents,
+                    restitution: phys.restitution.unwrap_or(default_rest).clamp(0.0, 1.0),
+                    friction: phys.friction.unwrap_or(0.25).clamp(0.0, 1.0),
                     position: layer.transform.position,
                     rotation: layer.transform.rotation,
                     velocity: phys.velocity.unwrap_or([0.0, 0.0, 0.0]),
                     angular_velocity: phys.angular_velocity.unwrap_or([0.0, 0.0, 0.0]),
-                    radius,
-                    restitution: phys.restitution.unwrap_or(default_rest),
-                    friction: phys.friction.unwrap_or(0.25),
-                    body_type: phys.body_type.clone(),
+                    initial_position: layer.transform.position,
+                    initial_rotation: layer.transform.rotation,
                     start_sec: layer.start_sec,
                     end_sec: layer.end_sec,
                 },
-            ));
+            );
         }
     }
 
-    for f in 1..=frame_index {
+    let mut keys: Vec<String> = bodies.keys().cloned().collect();
+    keys.sort();
+
+    let mut timeline = Vec::with_capacity(count);
+    let snapshot_map = |map: &HashMap<String, PhysicsBodySim>| -> HashMap<String, (Vec3, Vec3)> {
+        let mut snap = HashMap::new();
+        for (id, b) in map {
+            if b.body_type == "dynamic" || b.body_type == "kinematic" {
+                snap.insert(id.clone(), (b.position, b.rotation));
+            }
+        }
+        snap
+    };
+
+    timeline.push(snapshot_map(&bodies));
+    for f in 1..total_frames {
         let frame_start = ((f - 1) as f64) * dt;
         for s in 0..substeps {
             let t = frame_start + ((s + 1) as f64) * sub_dt;
-            for (_, b) in &mut bodies {
-                if t < b.start_sec || t > b.end_sec {
-                    continue;
-                }
-                if b.body_type == "dynamic" {
-                    let drag = (1.0 - air_drag * sub_dt).max(0.0);
-                    b.velocity[0] = (b.velocity[0] + world.gravity[0] * sub_dt) * drag;
-                    b.velocity[1] = (b.velocity[1] + world.gravity[1] * sub_dt) * drag;
-                    b.velocity[2] = (b.velocity[2] + world.gravity[2] * sub_dt) * drag;
-                    b.position[0] += b.velocity[0] * sub_dt;
-                    b.position[1] += b.velocity[1] * sub_dt;
-                    b.position[2] += b.velocity[2] * sub_dt;
-                    b.rotation[0] += b.angular_velocity[0] * sub_dt;
-                    b.rotation[1] += b.angular_velocity[1] * sub_dt;
-                    b.rotation[2] += b.angular_velocity[2] * sub_dt;
-                } else if b.body_type == "kinematic" {
-                    b.position[0] += b.velocity[0] * sub_dt;
-                    b.position[1] += b.velocity[1] * sub_dt;
-                    b.position[2] += b.velocity[2] * sub_dt;
-                    b.rotation[0] += b.angular_velocity[0] * sub_dt;
-                    b.rotation[1] += b.angular_velocity[1] * sub_dt;
-                    b.rotation[2] += b.angular_velocity[2] * sub_dt;
-                }
-                if let Some(floor_y) = world.floor_y {
-                    if b.body_type == "dynamic" && b.position[1] < floor_y + b.radius {
-                        b.position[1] = floor_y + b.radius;
-                        if b.velocity[1] < 0.0 {
-                            let bounce = -b.velocity[1] * b.restitution;
-                            b.velocity[1] = if bounce.abs() < 6.0 { 0.0 } else { bounce };
-                        }
-                        let fr = (1.0 - b.friction * sub_dt * 6.0).max(0.0);
-                        b.velocity[0] *= fr;
-                        b.velocity[2] *= fr;
-                    }
-                }
-            }
+            step_physics_substep(
+                &mut bodies,
+                &keys,
+                world.gravity,
+                air_drag,
+                world.floor_y,
+                joints,
+                sub_dt,
+                t,
+            );
         }
+        timeline.push(snapshot_map(&bodies));
     }
 
-    for (id, b) in bodies {
-        if b.body_type == "dynamic" || b.body_type == "kinematic" {
-            out.insert(id, (b.position, b.rotation));
+    timeline
+}
+
+fn mat4_from_trs(pos: Vec3, rot_deg: Vec3, scale: Vec3) -> [f64; 16] {
+    let (sx, cx) = rot_deg[0].to_radians().sin_cos();
+    let (sy, cy) = rot_deg[1].to_radians().sin_cos();
+    let (sz, cz) = rot_deg[2].to_radians().sin_cos();
+    [
+        cy * cz * scale[0],
+        cy * sz * scale[0],
+        -sy * scale[0],
+        0.0,
+        (cz * sx * sy - cx * sz) * scale[1],
+        (sz * sx * sy + cx * cz) * scale[1],
+        cy * sx * scale[1],
+        0.0,
+        (cz * cx * sy + sx * sz) * scale[2],
+        (sz * cx * sy - sx * cz) * scale[2],
+        cx * cy * scale[2],
+        0.0,
+        pos[0],
+        pos[1],
+        pos[2],
+        1.0,
+    ]
+}
+
+fn mat4_mul(a: &[f64; 16], b: &[f64; 16]) -> [f64; 16] {
+    let mut out = [0.0; 16];
+    for col in 0..4 {
+        for row in 0..4 {
+            out[col * 4 + row] = a[row] * b[col * 4]
+                + a[4 + row] * b[col * 4 + 1]
+                + a[8 + row] * b[col * 4 + 2]
+                + a[12 + row] * b[col * 4 + 3];
         }
     }
     out
 }
 
+fn extract_trs_from_mat4(m: &[f64; 16]) -> (Vec3, Vec3, Vec3) {
+    let position = [m[12], m[13], m[14]];
+    let sx = (m[0] * m[0] + m[1] * m[1] + m[2] * m[2]).sqrt().max(1e-6);
+    let sy = (m[4] * m[4] + m[5] * m[5] + m[6] * m[6]).sqrt().max(1e-6);
+    let sz = (m[8] * m[8] + m[9] * m[9] + m[10] * m[10]).sqrt().max(1e-6);
+    let scale = [sx, sy, sz];
+
+    let r00 = m[0] / sx;
+    let r10 = m[1] / sx;
+    let r20 = m[2] / sx;
+    let r21 = m[6] / sy;
+    let r11 = m[5] / sy;
+    let r22 = m[10] / sz;
+
+    let sy_angle = (-r20).clamp(-1.0, 1.0);
+    let ry = sy_angle.asin();
+    let (rx, rz) = if ry.cos().abs() > 1e-5 {
+        (r21.atan2(r22), r10.atan2(r00))
+    } else {
+        let mut rx_val = (m[8] / sz).atan2(r11);
+        if sy_angle < 0.0 {
+            rx_val = -rx_val;
+        }
+        (rx_val, 0.0)
+    };
+    (
+        position,
+        [rx.to_degrees(), ry.to_degrees(), rz.to_degrees()],
+        scale,
+    )
+}
+
 pub fn evaluate_frame(project: &KinetaProject, frame_index: u32) -> EvaluatedFrameState {
+    let timeline = prebake_physics_timeline(project, frame_index + 1);
+    let physics_map = timeline.get(frame_index as usize);
+    evaluate_frame_with_physics(project, frame_index, physics_map)
+}
+
+pub fn evaluate_frame_with_physics(
+    project: &KinetaProject,
+    frame_index: u32,
+    prebaked_physics: Option<&HashMap<String, (Vec3, Vec3)>>,
+) -> EvaluatedFrameState {
     let fps = project.canvas.fps.max(1.0);
     let time_sec = (frame_index as f64) / fps;
     let scene = project
@@ -740,17 +1567,50 @@ pub fn evaluate_frame(project: &KinetaProject, frame_index: u32) -> EvaluatedFra
         .find(|s| time_sec >= s.start_sec && time_sec <= s.end_sec)
         .unwrap_or(&project.scenes[0]);
 
-    let physics_map = simulate_physics_bodies(project, frame_index);
+    let background_color = scene
+        .background_color
+        .clone()
+        .unwrap_or_else(|| project.canvas.background_color.clone());
+    let env_cfg = scene.environment.as_ref().or(project.environment.as_ref());
+    let environment = EvaluatedEnvironmentState {
+        sky_top_color: env_cfg
+            .and_then(|e| e.sky_top_color.clone())
+            .unwrap_or_else(|| background_color.clone()),
+        sky_bottom_color: env_cfg
+            .and_then(|e| e.sky_bottom_color.clone())
+            .unwrap_or_else(|| background_color.clone()),
+        fog: env_cfg.and_then(|e| e.fog.clone()).unwrap_or(FogConfig {
+            enabled: false,
+            color: background_color.clone(),
+            near: 400.0,
+            far: 2000.0,
+        }),
+        bloom: env_cfg
+            .and_then(|e| e.bloom.clone())
+            .unwrap_or(BloomConfig {
+                enabled: false,
+                threshold: 0.72,
+                intensity: 0.45,
+            }),
+    };
 
-    let mut layer_positions = HashMap::new();
-    let mut pre_layers = Vec::new();
+    let empty_phys = HashMap::new();
+    let physics_map = prebaked_physics.unwrap_or(&empty_phys);
+
+    struct LocalEval<'a> {
+        layer: &'a Layer,
+        active: bool,
+        local_pos: Vec3,
+        local_rot: Vec3,
+        local_scale: Vec3,
+        local_mat: [f64; 16],
+        opacity: f64,
+    }
+
+    let mut local_map: HashMap<String, LocalEval> = HashMap::new();
     for layer in &scene.layers {
-        if layer.visible == Some(false) {
-            continue;
-        }
-        if time_sec < layer.start_sec || time_sec > layer.end_sec {
-            continue;
-        }
+        let active =
+            layer.visible != Some(false) && time_sec >= layer.start_sec && time_sec <= layer.end_sec;
         let kfs = layer.keyframes.as_ref();
         let mut position = interpolate_vec3(kfs, time_sec, layer.transform.position, |p| p.position);
         let mut rotation = interpolate_vec3(kfs, time_sec, layer.transform.rotation, |p| p.rotation);
@@ -763,8 +1623,76 @@ pub fn evaluate_frame(project: &KinetaProject, frame_index: u32) -> EvaluatedFra
             rotation = *phys_rot;
         }
 
+        local_map.insert(
+            layer.id.clone(),
+            LocalEval {
+                layer,
+                active,
+                local_pos: position,
+                local_rot: rotation,
+                local_scale: scale,
+                local_mat: mat4_from_trs(position, rotation, scale),
+                opacity,
+            },
+        );
+    }
+
+    fn resolve_world_mat(
+        id: &str,
+        local_map: &HashMap<String, LocalEval>,
+        cache: &mut HashMap<String, [f64; 16]>,
+        visiting: &mut HashSet<String>,
+    ) -> Option<[f64; 16]> {
+        if let Some(m) = cache.get(id) {
+            return Some(*m);
+        }
+        let entry = local_map.get(id)?;
+        if !visiting.insert(id.to_string()) {
+            return Some(entry.local_mat);
+        }
+        let world_mat = if let Some(pid) = entry.layer.parent_id.as_deref() {
+            if pid != id && local_map.contains_key(pid) {
+                if let Some(p_mat) = resolve_world_mat(pid, local_map, cache, visiting) {
+                    mat4_mul(&p_mat, &entry.local_mat)
+                } else {
+                    entry.local_mat
+                }
+            } else {
+                entry.local_mat
+            }
+        } else {
+            entry.local_mat
+        };
+        visiting.remove(id);
+        cache.insert(id.to_string(), world_mat);
+        Some(world_mat)
+    }
+
+    let mut world_mats: HashMap<String, [f64; 16]> = HashMap::new();
+    let mut visiting = HashSet::new();
+    for layer in &scene.layers {
+        resolve_world_mat(&layer.id, &local_map, &mut world_mats, &mut visiting);
+    }
+
+    let mut layer_positions = HashMap::new();
+    let mut pre_layers = Vec::new();
+    for layer in &scene.layers {
+        let Some(entry) = local_map.get(&layer.id) else {
+            continue;
+        };
+        let Some(world_mat) = world_mats.get(&layer.id).copied() else {
+            continue;
+        };
+        let (position, rotation, scale) = if layer.parent_id.is_some() {
+            extract_trs_from_mat4(&world_mat)
+        } else {
+            (entry.local_pos, entry.local_rot, entry.local_scale)
+        };
         layer_positions.insert(layer.id.clone(), position);
-        pre_layers.push((layer, position, rotation, scale, opacity));
+        if !entry.active {
+            continue;
+        }
+        pre_layers.push((layer, position, rotation, scale, world_mat, entry.opacity));
     }
 
     let cam_rig = scene.camera.as_ref().unwrap_or(&project.camera);
@@ -804,7 +1732,7 @@ pub fn evaluate_frame(project: &KinetaProject, frame_index: u32) -> EvaluatedFra
 
     let mut active_layers: Vec<EvaluatedLayerState> = pre_layers
         .into_iter()
-        .map(|(layer, position, rotation, scale, opacity)| {
+        .map(|(layer, position, rotation, scale, world_matrix, opacity)| {
             let dx = position[0] - camera_pos[0];
             let dy = position[1] - camera_pos[1];
             let dz = position[2] - camera_pos[2];
@@ -816,6 +1744,7 @@ pub fn evaluate_frame(project: &KinetaProject, frame_index: u32) -> EvaluatedFra
                 position,
                 rotation,
                 scale,
+                world_matrix,
                 opacity,
                 camera_distance: dist,
                 layer: layer.clone(),
@@ -872,10 +1801,8 @@ pub fn evaluate_frame(project: &KinetaProject, frame_index: u32) -> EvaluatedFra
         time_sec,
         width: project.canvas.width,
         height: project.canvas.height,
-        background_color: scene
-            .background_color
-            .clone()
-            .unwrap_or_else(|| project.canvas.background_color.clone()),
+        background_color,
+        environment,
         camera_pos,
         camera_target,
         camera_fov,

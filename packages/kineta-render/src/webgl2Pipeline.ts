@@ -1,6 +1,6 @@
-import type { EvaluatedCamera, EvaluatedLayer, LightRig, Vec3 } from '@kineta/schema';
+import type { EvaluatedCamera, EvaluatedLayer, FogConfig, LightRig, Vec3 } from '@kineta/schema';
 import {
-  getProceduralMesh,
+  getLayerMesh,
   mat4FromTRS,
   mat4LookAt,
   mat4Multiply,
@@ -13,18 +13,34 @@ precision highp float;
 
 layout(location = 0) in vec3 aPosition;
 layout(location = 1) in vec3 aNormal;
+layout(location = 2) in vec3 aColor;
 
 uniform mat4 uViewProj;
 uniform mat4 uModel;
 
 out vec3 vWorldPos;
 out vec3 vWorldNormal;
+out vec3 vVertexColor;
+out float vViewZ;
 
 void main() {
   vec4 worldPos = uModel * vec4(aPosition, 1.0);
   vWorldPos = worldPos.xyz;
-  vWorldNormal = mat3(uModel) * aNormal;
-  gl_Position = uViewProj * worldPos;
+
+  // Cofactor of upper 3x3 for non-uniform scale normals
+  vec3 m0 = uModel[0].xyz;
+  vec3 m1 = uModel[1].xyz;
+  vec3 m2 = uModel[2].xyz;
+  vec3 c0 = cross(m1, m2);
+  vec3 c1 = cross(m2, m0);
+  vec3 c2 = cross(m0, m1);
+  float detSign = dot(m0, c0) >= 0.0 ? 1.0 : -1.0;
+  vWorldNormal = (c0 * aNormal.x + c1 * aNormal.y + c2 * aNormal.z) * detSign;
+
+  vVertexColor = aColor;
+  vec4 clip = uViewProj * worldPos;
+  vViewZ = clip.w;
+  gl_Position = clip;
 }
 `;
 
@@ -33,6 +49,8 @@ precision highp float;
 
 in vec3 vWorldPos;
 in vec3 vWorldNormal;
+in vec3 vVertexColor;
+in float vViewZ;
 
 uniform vec3 uCameraPos;
 uniform vec3 uKeyDir;
@@ -50,12 +68,20 @@ uniform float uRoughness;
 uniform float uEmissiveIntensity;
 uniform float uOpacity;
 uniform float uIsWireframe;
+uniform float uHasVertexColors;
+
+uniform vec3 uFogColor;
+uniform float uFogEnabled;
+uniform float uFogNear;
+uniform float uFogFar;
 
 out vec4 fragColor;
 
 void main() {
+  vec3 albedo = uHasVertexColors > 0.5 ? vVertexColor : uBaseColor;
   if (uIsWireframe > 0.5) {
-    fragColor = vec4(uBaseColor, uOpacity);
+    float fogFactor = clamp((vViewZ - uFogNear) / max(1.0, uFogFar - uFogNear), 0.0, 1.0) * uFogEnabled;
+    fragColor = vec4(mix(uBaseColor, uFogColor, fogFactor), uOpacity);
     return;
   }
 
@@ -74,13 +100,15 @@ void main() {
   vec3 rimDir = normalize(uRimPos - vWorldPos);
   float rim = max(dot(N, rimDir), 0.0) * fresnel * uRimIntensity;
 
-  vec3 ambient = uBaseColor * uAmbientColor * max(0.25, uAmbientIntensity);
-  vec3 diffuse = uBaseColor * uKeyColor * ndotl * uKeyIntensity * (1.0 - uMetalness * 0.45);
-  vec3 specular = mix(vec3(1.0), uBaseColor, uMetalness) * uKeyColor * spec;
+  vec3 ambient = albedo * uAmbientColor * max(0.25, uAmbientIntensity);
+  vec3 diffuse = albedo * uKeyColor * ndotl * uKeyIntensity * (1.0 - uMetalness * 0.45);
+  vec3 specular = mix(vec3(1.0), albedo, uMetalness) * uKeyColor * spec;
   vec3 rimContrib = uRimColor * rim;
-  vec3 emissive = uBaseColor * uEmissiveIntensity;
+  vec3 emissive = albedo * uEmissiveIntensity;
 
   vec3 color = ambient + diffuse + specular + rimContrib + emissive;
+  float fogFactor = clamp((vViewZ - uFogNear) / max(1.0, uFogFar - uFogNear), 0.0, 1.0) * uFogEnabled;
+  color = mix(color, uFogColor, fogFactor);
   fragColor = vec4(color, uOpacity);
 }
 `;
@@ -168,7 +196,8 @@ export class WebGL2MeshPipeline {
     height: number,
     camera: EvaluatedCamera,
     lights: LightRig[],
-    evLayer: EvaluatedLayer
+    evLayer: EvaluatedLayer,
+    fog?: FogConfig
   ): HTMLCanvasElement | null {
     if (!this.gl || !this.program || this.contextLost) return null;
     if (evLayer.layer.kind !== '3d') return null;
@@ -191,7 +220,10 @@ export class WebGL2MeshPipeline {
     const proj = mat4Perspective(camera.fov, aspect, camera.near, camera.far);
     const view = mat4LookAt(camera.position, camera.target);
     const viewProj = mat4Multiply(proj, view);
-    const model = mat4FromTRS(evLayer.position, evLayer.rotation, evLayer.scale);
+    const model =
+      evLayer.worldMatrix.length === 16
+        ? new Float32Array(evLayer.worldMatrix)
+        : mat4FromTRS(evLayer.position, evLayer.rotation, evLayer.scale);
 
     const ambient = lights.find((l) => l.type === 'ambient');
     const key = lights.find((l) => l.type === 'directional') ?? lights[0];
@@ -213,11 +245,12 @@ export class WebGL2MeshPipeline {
     gl.uniform3fv(u('uAmbientColor'), parseHexColorRgb(ambient?.color ?? '#DCE2EE'));
     gl.uniform1f(u('uAmbientIntensity'), ambient?.intensity ?? 0.35);
 
-    const mesh = getProceduralMesh(
-      evLayer.layer.meshType,
-      evLayer.layer.radius ?? 120,
-      evLayer.layer.segments ?? 24
-    );
+    gl.uniform3fv(u('uFogColor'), parseHexColorRgb(fog?.color ?? '#121214'));
+    gl.uniform1f(u('uFogEnabled'), fog?.enabled ? 1.0 : 0.0);
+    gl.uniform1f(u('uFogNear'), fog?.near ?? 400);
+    gl.uniform1f(u('uFogFar'), fog?.far ?? 2000);
+
+    const mesh = getLayerMesh(evLayer.layer);
 
     const posBuf = gl.createBuffer();
     gl.bindBuffer(gl.ARRAY_BUFFER, posBuf);
@@ -231,6 +264,19 @@ export class WebGL2MeshPipeline {
     gl.enableVertexAttribArray(1);
     gl.vertexAttribPointer(1, 3, gl.FLOAT, false, 0, 0);
 
+    let colorBuf: WebGLBuffer | null = null;
+    const hasVertexColors = Boolean(mesh.colors && mesh.colors.length === mesh.positions.length);
+    if (hasVertexColors && mesh.colors) {
+      colorBuf = gl.createBuffer();
+      gl.bindBuffer(gl.ARRAY_BUFFER, colorBuf);
+      gl.bufferData(gl.ARRAY_BUFFER, mesh.colors, gl.STATIC_DRAW);
+      gl.enableVertexAttribArray(2);
+      gl.vertexAttribPointer(2, 3, gl.FLOAT, false, 0, 0);
+    } else {
+      gl.disableVertexAttribArray(2);
+      gl.vertexAttrib3f(2, 1, 1, 1);
+    }
+
     const idxBuf = gl.createBuffer();
     gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, idxBuf);
     gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, mesh.indices, gl.STATIC_DRAW);
@@ -242,6 +288,7 @@ export class WebGL2MeshPipeline {
     gl.uniform1f(u('uEmissiveIntensity'), evLayer.emissiveIntensityOverride ?? mat.emissiveIntensity ?? 0);
     gl.uniform1f(u('uOpacity'), evLayer.opacity);
     gl.uniform1f(u('uIsWireframe'), 0.0);
+    gl.uniform1f(u('uHasVertexColors'), hasVertexColors ? 1.0 : 0.0);
 
     gl.drawElements(gl.TRIANGLES, mesh.indices.length, gl.UNSIGNED_SHORT, 0);
 
@@ -259,6 +306,7 @@ export class WebGL2MeshPipeline {
 
     gl.deleteBuffer(posBuf);
     gl.deleteBuffer(normBuf);
+    if (colorBuf) gl.deleteBuffer(colorBuf);
     gl.deleteBuffer(idxBuf);
 
     return this.canvas;
@@ -272,3 +320,4 @@ export class WebGL2MeshPipeline {
     this.program = null;
   }
 }
+

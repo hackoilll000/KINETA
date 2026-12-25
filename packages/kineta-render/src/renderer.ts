@@ -68,6 +68,8 @@ export class KinetaRenderer {
   private ctx: CanvasRenderingContext2D;
   private backdropCanvas: HTMLCanvasElement;
   private backdropCtx: CanvasRenderingContext2D;
+  private bloomCanvas: HTMLCanvasElement;
+  private bloomCtx: CanvasRenderingContext2D;
   private webgpuPipeline: WebGPUMeshPipeline;
   private webglPipeline: WebGL2MeshPipeline;
 
@@ -90,6 +92,14 @@ export class KinetaRenderer {
       throw new Error('KINETA: Unable to acquire offscreen backdrop context.');
     }
     this.backdropCtx = bCtx;
+
+    this.bloomCanvas = document.createElement('canvas');
+    const blCtx = this.bloomCanvas.getContext('2d', { willReadFrequently: true });
+    if (!blCtx) {
+      throw new Error('KINETA: Unable to acquire offscreen bloom context.');
+    }
+    this.bloomCtx = blCtx;
+
     this.webgpuPipeline = new WebGPUMeshPipeline();
     this.webglPipeline = new WebGL2MeshPipeline({
       preserveDrawingBuffer: options.preserveDrawingBuffer ?? false,
@@ -139,7 +149,15 @@ export class KinetaRenderer {
     ctx.save();
     ctx.clearRect(0, 0, width, height);
 
-    ctx.fillStyle = evaluated.backgroundColor || '#121214';
+    const { skyTopColor, skyBottomColor, fog, bloom } = evaluated.environment;
+    if (skyTopColor !== skyBottomColor) {
+      const skyGrad = ctx.createLinearGradient(0, 0, 0, height);
+      skyGrad.addColorStop(0, skyTopColor);
+      skyGrad.addColorStop(1, skyBottomColor);
+      ctx.fillStyle = skyGrad;
+    } else {
+      ctx.fillStyle = evaluated.backgroundColor || '#121214';
+    }
     ctx.fillRect(0, 0, width, height);
 
     const grad = ctx.createRadialGradient(
@@ -151,7 +169,7 @@ export class KinetaRenderer {
       Math.max(width, height) * 0.75
     );
     grad.addColorStop(0, 'rgba(226, 228, 233, 0.045)');
-    grad.addColorStop(1, 'rgba(0, 0, 0, 0.35)');
+    grad.addColorStop(1, 'rgba(0, 0, 0, 0.28)');
     ctx.fillStyle = grad;
     ctx.fillRect(0, 0, width, height);
 
@@ -172,6 +190,8 @@ export class KinetaRenderer {
             ? 'webgl2'
             : 'cpu';
 
+    const defaultFloorY = project.physics?.floorY ?? -160;
+
     for (const evLayer of evaluated.layers) {
       const dofBlur = this.computeDofBlur(camera, evLayer.cameraDistance);
       const totalBlur = evLayer.blur + dofBlur;
@@ -182,18 +202,29 @@ export class KinetaRenderer {
       }
 
       if (evLayer.kind === '3d') {
+        if (evLayer.layer.castGroundShadow) {
+          this.draw3DGroundShadow(
+            ctx,
+            viewProj,
+            width,
+            height,
+            evLayer,
+            evLayer.layer.groundY ?? defaultFloorY
+          );
+        }
         if (backendUsed === 'webgpu') {
           const gpuCanvas = this.webgpuPipeline.renderSingleMesh(
             width,
             height,
             camera,
             evaluated.lights,
-            evLayer
+            evLayer,
+            fog
           );
           if (gpuCanvas) {
             ctx.drawImage(gpuCanvas, 0, 0, width, height);
           } else {
-            render3DMeshSoftware(ctx, width, height, camera, evaluated.lights, evLayer);
+            render3DMeshSoftware(ctx, width, height, camera, evaluated.lights, evLayer, fog);
           }
         } else if (backendUsed === 'webgl2') {
           const glCanvas = this.webglPipeline.renderSingleMesh(
@@ -201,15 +232,16 @@ export class KinetaRenderer {
             height,
             camera,
             evaluated.lights,
-            evLayer
+            evLayer,
+            fog
           );
           if (glCanvas) {
             ctx.drawImage(glCanvas, 0, 0, width, height);
           } else {
-            render3DMeshSoftware(ctx, width, height, camera, evaluated.lights, evLayer);
+            render3DMeshSoftware(ctx, width, height, camera, evaluated.lights, evLayer, fog);
           }
         } else {
-          render3DMeshSoftware(ctx, width, height, camera, evaluated.lights, evLayer);
+          render3DMeshSoftware(ctx, width, height, camera, evaluated.lights, evLayer, fog);
         }
       } else if (evLayer.kind === '2.5d') {
         this.render25DPlane(ctx, viewProj, width, height, camera.position, evLayer);
@@ -222,6 +254,10 @@ export class KinetaRenderer {
       }
 
       ctx.restore();
+    }
+
+    if (bloom.enabled && bloom.intensity > 0.01) {
+      this.applyBloomPass(ctx, width, height, bloom.threshold, bloom.intensity);
     }
 
     if (evaluated.activeCaption) {
@@ -243,6 +279,128 @@ export class KinetaRenderer {
       backendUsed,
       evaluated,
     };
+  }
+
+  private draw3DGroundShadow(
+    ctx: CanvasRenderingContext2D,
+    viewProj: Mat4,
+    width: number,
+    height: number,
+    evLayer: EvaluatedLayer,
+    groundY: number
+  ): void {
+    const layer = evLayer.layer;
+    if (layer.kind !== '3d') return;
+    const shadowProj = projectWorldPoint(
+      [evLayer.position[0], groundY, evLayer.position[2]],
+      viewProj,
+      width,
+      height
+    );
+    if (!shadowProj.visible) return;
+    const baseRad = layer.radiusBottom ?? layer.radius ?? (layer.width ? layer.width * 0.35 : 85);
+    const heightAboveFloor = Math.max(0, evLayer.position[1] - groundY);
+    const shadowScale = Math.max(0.35, 1 - heightAboveFloor / 520);
+    const persp = Math.max(0.2, (height * 0.95) / Math.max(120, shadowProj.w));
+    const rx = Math.max(14, baseRad * 1.15 * Math.max(evLayer.scale[0], evLayer.scale[2]) * persp * shadowScale);
+    const ry = rx * 0.32;
+
+    ctx.save();
+    ctx.globalAlpha = evLayer.opacity * 0.52 * shadowScale;
+    const grad = ctx.createRadialGradient(shadowProj.x, shadowProj.y, rx * 0.1, shadowProj.x, shadowProj.y, rx);
+    grad.addColorStop(0, 'rgba(0, 0, 0, 0.72)');
+    grad.addColorStop(1, 'rgba(0, 0, 0, 0)');
+    ctx.fillStyle = grad;
+    ctx.beginPath();
+    ctx.ellipse(shadowProj.x, shadowProj.y, rx, ry, 0, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.restore();
+  }
+
+  private applyBloomPass(
+    ctx: CanvasRenderingContext2D,
+    width: number,
+    height: number,
+    threshold: number,
+    intensity: number
+  ): void {
+    const bw = Math.max(64, Math.round(width * 0.25));
+    const bh = Math.max(36, Math.round(height * 0.25));
+    if (this.bloomCanvas.width !== bw || this.bloomCanvas.height !== bh) {
+      this.bloomCanvas.width = bw;
+      this.bloomCanvas.height = bh;
+    }
+
+    const bCtx = this.bloomCtx;
+    bCtx.clearRect(0, 0, bw, bh);
+    bCtx.drawImage(this.targetCanvas, 0, 0, bw, bh);
+    const img = bCtx.getImageData(0, 0, bw, bh);
+    const data = img.data;
+    const thresh255 = Math.max(10, Math.min(254, threshold * 255));
+
+    // Bright-pass threshold
+    for (let i = 0; i < data.length; i += 4) {
+      const lum = 0.2126 * data[i] + 0.7152 * data[i + 1] + 0.0722 * data[i + 2];
+      if (lum <= thresh255) {
+        data[i] = 0;
+        data[i + 1] = 0;
+        data[i + 2] = 0;
+        data[i + 3] = 0;
+      } else {
+        const gain = (lum - thresh255) / Math.max(1, 255 - thresh255);
+        data[i] = Math.min(255, Math.round(data[i] * gain));
+        data[i + 1] = Math.min(255, Math.round(data[i + 1] * gain));
+        data[i + 2] = Math.min(255, Math.round(data[i + 2] * gain));
+        data[i + 3] = 255;
+      }
+    }
+
+    // Separable 5-tap box blur (horizontal then vertical)
+    const tmp = new Uint8ClampedArray(data.length);
+    const rad = 3;
+    const span = rad * 2 + 1;
+    for (let y = 0; y < bh; y++) {
+      for (let x = 0; x < bw; x++) {
+        let r = 0, g = 0, b = 0;
+        for (let k = -rad; k <= rad; k++) {
+          const sx = Math.max(0, Math.min(bw - 1, x + k));
+          const si = (y * bw + sx) * 4;
+          r += data[si];
+          g += data[si + 1];
+          b += data[si + 2];
+        }
+        const di = (y * bw + x) * 4;
+        tmp[di] = r / span;
+        tmp[di + 1] = g / span;
+        tmp[di + 2] = b / span;
+        tmp[di + 3] = 255;
+      }
+    }
+    for (let y = 0; y < bh; y++) {
+      for (let x = 0; x < bw; x++) {
+        let r = 0, g = 0, b = 0;
+        for (let k = -rad; k <= rad; k++) {
+          const sy = Math.max(0, Math.min(bh - 1, y + k));
+          const si = (sy * bw + x) * 4;
+          r += tmp[si];
+          g += tmp[si + 1];
+          b += tmp[si + 2];
+        }
+        const di = (y * bw + x) * 4;
+        data[di] = r / span;
+        data[di + 1] = g / span;
+        data[di + 2] = b / span;
+        data[di + 3] = 255;
+      }
+    }
+
+    bCtx.putImageData(img, 0, 0);
+    ctx.save();
+    ctx.globalCompositeOperation = 'lighter';
+    ctx.globalAlpha = Math.max(0, Math.min(1.5, intensity));
+    ctx.imageSmoothingEnabled = true;
+    ctx.drawImage(this.bloomCanvas, 0, 0, width, height);
+    ctx.restore();
   }
 
   public captureFrameRGBA(

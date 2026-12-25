@@ -1,0 +1,416 @@
+{
+  "$schema": "../packages/kineta-schema/schema/kineta.schema.json",
+  "version": "1.0",
+  "meta": {
+    "title": "KINETA v0.3 Forest 3D Rig & Atmosphere",
+    "author": "AYUSH MONDAL · YouTube: TRB FIREOPS",
+    "description": "Demonstrates hierarchical parentId 3D rigs, cylinder/cone/capsule/plane heightNoise terrain, trefoil torusKnot, vertex-colored customMesh crystal, ground contact shadows, depth fog, sky gradient, bloom, and box-vs-sphere rigid-body collisions.",
+    "seed": 303
+  },
+  "canvas": {
+    "width": 1920,
+    "height": 1080,
+    "fps": 60,
+    "durationSeconds": 6,
+    "backgroundColor": "#121214"
+  },
+  "environment": {
+    "skyTopColor": "#0B1220",
+    "skyBottomColor": "#1E293B",
+    "fog": {
+      "enabled": true,
+      "color": "#1A2230",
+      "near": 680,
+      "far": 2500
+    },
+    "bloom": {
+      "enabled": true,
+      "threshold": 0.72,
+      "intensity": 0.42
+    }
+  },
+  "physics": {
+    "enabled": true,
+    "gravity": [0, -980, 0],
+    "airDrag": 0.02,
+    "substeps": 4,
+    "floorY": -175,
+    "restitution": 0.78,
+    "seed": 303
+  },
+  "camera": {
+    "position": [0, 95, 1080],
+    "target": [0, -10, 0],
+    "fov": 45,
+    "near": 10,
+    "far": 8000,
+    "rigMode": "orbit",
+    "orbitSpeedDegPerSec": 6
+  },
+  "lights": [
+    {
+      "id": "ambient",
+      "type": "ambient",
+      "color": "#B8C7DC",
+      "intensity": 0.44
+    },
+    {
+      "id": "sun",
+      "type": "directional",
+      "color": "#F8FAFC",
+      "intensity": 1.35,
+      "position": [440, 620, 560]
+    },
+    {
+      "id": "accent",
+      "type": "point",
+      "color": "#F59E0B",
+      "intensity": 0.95,
+      "position": [-320, 120, 260]
+    }
+  ],
+  "scenes": [
+    {
+      "id": "forest-3d-main",
+      "name": "Forest 3D Rig Stage",
+      "startSec": 0,
+      "endSec": 6,
+      "layers": [
+        {
+          "id": "headline-2d",
+          "name": "2D Forest Showcase Title",
+          "kind": "2d",
+          "startSec": 0,
+          "endSec": 6,
+          "transform": {
+            "position": [0, 315, 0],
+            "rotation": [0, 0, 0],
+            "scale": [1, 1, 1]
+          },
+          "text": {
+            "content": "KINETA V0.3 · 3D RIG & ATMOSPHERE",
+            "fontFamily": "Plus Jakarta Sans",
+            "fontSize": 52,
+            "fontWeight": 800,
+            "letterSpacing": 2,
+            "align": "center",
+            "color": "#F5F5F0",
+            "staggerBy": "word",
+            "staggerDelaySec": 0.06,
+            "staggerDurationSec": 0.4,
+            "staggerOffsetY": 18
+          }
+        },
+        {
+          "id": "terrain-ground",
+          "name": "Height-Noise Terrain Plane",
+          "kind": "3d",
+          "meshType": "plane",
+          "width": 2200,
+          "depth": 2200,
+          "subdivisionsX": 24,
+          "subdivisionsZ": 24,
+          "heightNoise": {
+            "amplitude": 20,
+            "frequency": 0.008,
+            "seed": 42
+          },
+          "startSec": 0,
+          "endSec": 6,
+          "transform": {
+            "position": [0, -180, -120],
+            "rotation": [0, 0, 0],
+            "scale": [1, 1, 1]
+          },
+          "material": {
+            "color": "#233529",
+            "metalness": 0.08,
+            "roughness": 0.92
+          }
+        },
+        {
+          "id": "tree-trunk",
+          "name": "Tree Trunk Root Rig",
+          "kind": "3d",
+          "meshType": "cylinder",
+          "radiusTop": 18,
+          "radiusBottom": 28,
+          "height": 170,
+          "radialSegments": 16,
+          "castGroundShadow": true,
+          "groundY": -175,
+          "startSec": 0,
+          "endSec": 6,
+          "transform": {
+            "position": [-260, -90, -40],
+            "rotation": [0, 0, -4],
+            "scale": [1, 1, 1]
+          },
+          "material": {
+            "color": "#7C5238",
+            "metalness": 0.05,
+            "roughness": 0.86
+          },
+          "keyframes": [
+            {
+              "timeSec": 0,
+              "properties": { "rotation": [0, 0, -4] }
+            },
+            {
+              "timeSec": 3,
+              "easing": "easeInOutCubic",
+              "properties": { "rotation": [0, 8, 4] }
+            },
+            {
+              "timeSec": 6,
+              "easing": "easeInOutCubic",
+              "properties": { "rotation": [0, 0, -4] }
+            }
+          ]
+        },
+        {
+          "id": "tree-branch",
+          "name": "Tree Capsule Branch",
+          "kind": "3d",
+          "parentId": "tree-trunk",
+          "meshType": "capsule",
+          "radius": 10,
+          "height": 72,
+          "startSec": 0,
+          "endSec": 6,
+          "transform": {
+            "position": [36, 26, 8],
+            "rotation": [0, 0, -56],
+            "scale": [1, 1, 1]
+          },
+          "material": {
+            "color": "#8D5E40",
+            "metalness": 0.05,
+            "roughness": 0.84
+          }
+        },
+        {
+          "id": "tree-canopy-lower",
+          "name": "Tree Lower Foliage Cone",
+          "kind": "3d",
+          "parentId": "tree-trunk",
+          "meshType": "cone",
+          "radius": 112,
+          "height": 170,
+          "radialSegments": 18,
+          "castGroundShadow": true,
+          "groundY": -175,
+          "startSec": 0,
+          "endSec": 6,
+          "transform": {
+            "position": [0, 96, 0],
+            "rotation": [0, 0, 0],
+            "scale": [1, 1, 1]
+          },
+          "material": {
+            "color": "#2D6A4F",
+            "metalness": 0.1,
+            "roughness": 0.72
+          }
+        },
+        {
+          "id": "tree-canopy-upper",
+          "name": "Tree Upper Foliage Cone",
+          "kind": "3d",
+          "parentId": "tree-canopy-lower",
+          "meshType": "cone",
+          "radius": 78,
+          "height": 135,
+          "radialSegments": 18,
+          "startSec": 0,
+          "endSec": 6,
+          "transform": {
+            "position": [0, 90, 0],
+            "rotation": [0, 0, 0],
+            "scale": [1, 1, 1]
+          },
+          "material": {
+            "color": "#40916C",
+            "metalness": 0.1,
+            "roughness": 0.66
+          }
+        },
+        {
+          "id": "hero-trefoil",
+          "name": "True Trefoil TorusKnot",
+          "kind": "3d",
+          "meshType": "torusKnot",
+          "radius": 92,
+          "segments": 40,
+          "castGroundShadow": true,
+          "groundY": -175,
+          "startSec": 0,
+          "endSec": 6,
+          "transform": {
+            "position": [0, 95, -110],
+            "rotation": [12, 0, 0],
+            "scale": [1, 1, 1]
+          },
+          "material": {
+            "color": "#E2E4E9",
+            "metalness": 0.88,
+            "roughness": 0.18,
+            "emissiveIntensity": 0.25
+          },
+          "keyframes": [
+            {
+              "timeSec": 0,
+              "properties": { "rotation": [12, 0, 0] }
+            },
+            {
+              "timeSec": 6,
+              "easing": "linear",
+              "properties": { "rotation": [12, 360, 120] }
+            }
+          ]
+        },
+        {
+          "id": "custom-crystal",
+          "name": "Custom Vertex-Colored Crystal",
+          "kind": "3d",
+          "meshType": "customMesh",
+          "castGroundShadow": true,
+          "groundY": -175,
+          "startSec": 0,
+          "endSec": 6,
+          "vertices": [
+            [0, 120, 0],
+            [64, 0, 64],
+            [64, 0, -64],
+            [-64, 0, -64],
+            [-64, 0, 64],
+            [0, -120, 0]
+          ],
+          "indices": [
+            0, 4, 1,
+            0, 1, 2,
+            0, 2, 3,
+            0, 3, 4,
+            5, 1, 4,
+            5, 2, 1,
+            5, 3, 2,
+            5, 4, 3
+          ],
+          "vertexColors": [
+            "#FEF08A",
+            "#34D399",
+            "#38BDF8",
+            "#F59E0B",
+            "#6EE7B7",
+            "#2563EB"
+          ],
+          "transform": {
+            "position": [275, 42, 10],
+            "rotation": [14, 0, 8],
+            "scale": [1, 1, 1]
+          },
+          "material": {
+            "color": "#FFFFFF",
+            "metalness": 0.48,
+            "roughness": 0.22,
+            "emissiveIntensity": 0.32
+          },
+          "keyframes": [
+            {
+              "timeSec": 0,
+              "properties": { "rotation": [14, 0, 8] }
+            },
+            {
+              "timeSec": 6,
+              "easing": "linear",
+              "properties": { "rotation": [14, 360, 8] }
+            }
+          ]
+        },
+        {
+          "id": "crate-collider",
+          "name": "Static Box Collider Crate",
+          "kind": "3d",
+          "meshType": "cube",
+          "radius": 52,
+          "castGroundShadow": true,
+          "groundY": -175,
+          "startSec": 0,
+          "endSec": 6,
+          "transform": {
+            "position": [80, -123, 55],
+            "rotation": [0, 12, 0],
+            "scale": [1, 1, 1]
+          },
+          "physics": {
+            "bodyType": "static",
+            "mass": 12,
+            "collider": "box",
+            "halfExtents": [52, 52, 52],
+            "restitution": 0.82
+          },
+          "material": {
+            "color": "#64748B",
+            "metalness": 0.4,
+            "roughness": 0.48
+          }
+        },
+        {
+          "id": "orb-collider",
+          "name": "Dynamic Sphere Collider Orb",
+          "kind": "3d",
+          "meshType": "sphere",
+          "radius": 42,
+          "castGroundShadow": true,
+          "groundY": -175,
+          "startSec": 0,
+          "endSec": 6,
+          "transform": {
+            "position": [-25, 175, 55],
+            "rotation": [0, 0, 0],
+            "scale": [1, 1, 1]
+          },
+          "physics": {
+            "bodyType": "dynamic",
+            "mass": 1.6,
+            "collider": "sphere",
+            "radius": 42,
+            "velocity": [145, -15, 0],
+            "angularVelocity": [45, 95, 25],
+            "restitution": 0.84,
+            "friction": 0.16
+          },
+          "material": {
+            "color": "#F59E0B",
+            "metalness": 0.65,
+            "roughness": 0.2,
+            "emissiveIntensity": 0.4
+          }
+        },
+        {
+          "id": "fireflies-vfx",
+          "name": "Parented Canopy Fireflies",
+          "kind": "particles",
+          "parentId": "tree-trunk",
+          "preset": "sparks",
+          "emitterPosition": [0, 110, 20],
+          "emitRate": 26,
+          "maxParticles": 80,
+          "lifetimeSec": 2.2,
+          "colorStart": "#FCD34D",
+          "colorEnd": "#34D399",
+          "gravityScale": -0.04,
+          "wind": [12, 8, 0],
+          "seed": 909,
+          "startSec": 0,
+          "endSec": 6,
+          "transform": {
+            "position": [0, 0, 0],
+            "rotation": [0, 0, 0],
+            "scale": [1, 1, 1]
+          }
+        }
+      ]
+    }
+  ]
+}

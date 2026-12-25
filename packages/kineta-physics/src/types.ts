@@ -61,6 +61,7 @@ export interface PhysicsLayerInput {
   radius?: number;
   width?: number;
   height?: number;
+  depth?: number;
   physics?: RigidBodyConfig;
 }
 
@@ -89,6 +90,7 @@ export interface PhysicsBodyState {
   mass: number;
   collider: PhysicsColliderType;
   colliderRadius: number;
+  halfExtents: PhysicsVec3;
   restitution: number;
   friction: number;
   position: PhysicsVec3;

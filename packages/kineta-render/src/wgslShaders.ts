@@ -9,6 +9,8 @@ struct FrameUniforms {
   rimLightColor: vec4<f32>,
   baseColor: vec4<f32>,
   materialParams: vec4<f32>, // x: metalness, y: roughness, z: emissiveIntensity, w: opacity
+  fogColor: vec4<f32>,       // rgb: fog color, w: fog enabled (0 or 1)
+  fogParams: vec4<f32>,      // x: near, y: far, z: hasVertexColors, w: 0
 };
 
 @group(0) @binding(0) var<uniform> u: FrameUniforms;
@@ -16,12 +18,15 @@ struct FrameUniforms {
 struct VertexIn {
   @location(0) position: vec3<f32>,
   @location(1) normal: vec3<f32>,
+  @location(2) color: vec3<f32>,
 };
 
 struct VertexOut {
   @builtin(position) clipPos: vec4<f32>,
   @location(0) worldPos: vec3<f32>,
   @location(1) worldNormal: vec3<f32>,
+  @location(2) vertexColor: vec3<f32>,
+  @location(3) viewZ: f32,
 };
 
 @vertex
@@ -29,8 +34,18 @@ fn vs_main(input: VertexIn) -> VertexOut {
   var out: VertexOut;
   let world = u.model * vec4<f32>(input.position, 1.0);
   out.worldPos = world.xyz;
-  out.worldNormal = normalize((u.model * vec4<f32>(input.normal, 0.0)).xyz);
+
+  // Cofactor of upper 3x3 for non-uniform scale normals
+  let c0 = cross(u.model[1].xyz, u.model[2].xyz);
+  let c1 = cross(u.model[2].xyz, u.model[0].xyz);
+  let c2 = cross(u.model[0].xyz, u.model[1].xyz);
+  let detSign = select(-1.0, 1.0, dot(u.model[0].xyz, c0) >= 0.0);
+  let nWorld = (c0 * input.normal.x + c1 * input.normal.y + c2 * input.normal.z) * detSign;
+  out.worldNormal = normalize(nWorld);
+
+  out.vertexColor = input.color;
   out.clipPos = u.viewProj * world;
+  out.viewZ = out.clipPos.w;
   return out;
 }
 
@@ -50,13 +65,17 @@ fn fs_main(input: VertexOut) -> @location(0) vec4<f32> {
   let rimDir = normalize(u.rimLightPos.xyz - input.worldPos);
   let rim = max(dot(N, rimDir), 0.0) * fresnel * u.rimLightColor.w;
 
-  let ambient = u.baseColor.rgb * 0.22;
-  let diffuse = u.baseColor.rgb * u.keyLightColor.rgb * ndotl * u.keyLightColor.w;
+  let albedo = mix(u.baseColor.rgb, input.vertexColor, u.fogParams.z);
+  let ambient = albedo * 0.22;
+  let diffuse = albedo * u.keyLightColor.rgb * ndotl * u.keyLightColor.w;
   let specular = u.keyLightColor.rgb * spec;
   let rimContrib = u.rimLightColor.rgb * rim;
-  let emissive = u.baseColor.rgb * u.materialParams.z;
+  let emissive = albedo * u.materialParams.z;
 
-  let color = ambient + diffuse + specular + rimContrib + emissive;
+  var color = ambient + diffuse + specular + rimContrib + emissive;
+  let fogSpan = max(1.0, u.fogParams.y - u.fogParams.x);
+  let fogFactor = clamp((input.viewZ - u.fogParams.x) / fogSpan, 0.0, 1.0) * u.fogColor.w;
+  color = mix(color, u.fogColor.rgb, fogFactor);
   return vec4<f32>(color, u.materialParams.w);
 }
 `;
