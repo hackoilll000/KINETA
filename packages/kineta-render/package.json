@@ -1,0 +1,12 @@
+{
+  "name": "@kineta/render",
+  "version": "0.1.0",
+  "description": "Unified 3-tier deterministic 2D / 2.5D / 2.7D / 3D GPU and software renderer for KINETA.",
+  "type": "module",
+  "main": "./src/index.ts",
+  "types": "./src/index.ts",
+  "scripts": {
+    "lint": "tsc --noEmit",
+    "build": "tsc"
+  }
+}

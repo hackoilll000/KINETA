@@ -1,0 +1,29 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 390 780" width="390" height="780" role="img" aria-label="KINETA Studio Mobile Preview">
+  <rect width="390" height="780" rx="28" fill="#121214" stroke="#F5F5F0" stroke-opacity="0.14"/>
+  <text x="24" y="38" fill="#F5F5F0" font-family="Plus Jakarta Sans, sans-serif" font-size="14" font-weight="700" letter-spacing="3">KINETA</text>
+  <rect x="296" y="18" width="70" height="28" rx="6" fill="#E2E4E9"/>
+  <text x="314" y="36" fill="#121214" font-family="DM Sans, sans-serif" font-size="11" font-weight="600">Export</text>
+  <line x1="0" y1="56" x2="390" y2="56" stroke="#F5F5F0" stroke-opacity="0.08"/>
+
+  <!-- Pinned Mobile Viewport -->
+  <rect x="16" y="72" width="358" height="260" rx="10" fill="#181B20" stroke="#F5F5F0" stroke-opacity="0.12"/>
+  <text x="195" y="138" text-anchor="middle" fill="#F5F5F0" font-family="Plus Jakarta Sans, sans-serif" font-size="22" font-weight="700" letter-spacing="3">SCENE GRAPH</text>
+  <polygon points="195,165 230,200 195,235 160,200" fill="#121214" stroke="#E2E4E9" stroke-width="1.5"/>
+  <rect x="55" y="255" width="280" height="56" rx="8" fill="#121214" stroke="#F5F5F0" stroke-opacity="0.16"/>
+  <text x="72" y="282" fill="#F5F5F0" font-family="Plus Jakarta Sans, sans-serif" font-size="12" font-weight="600">9:16 VERTICAL · 60 FPS</text>
+
+  <!-- Touch Tabs -->
+  <rect x="16" y="348" width="114" height="38" rx="6" fill="#E2E4E9"/>
+  <text x="46" y="371" fill="#121214" font-family="DM Sans, sans-serif" font-size="12" font-weight="600">Timeline</text>
+  <rect x="138" y="348" width="114" height="38" rx="6" fill="#181B20"/>
+  <text x="161" y="371" fill="#8E929B" font-family="DM Sans, sans-serif" font-size="12">Scene JSON</text>
+  <rect x="260" y="348" width="114" height="38" rx="6" fill="#181B20"/>
+  <text x="290" y="371" fill="#8E929B" font-family="DM Sans, sans-serif" font-size="12">Inspector</text>
+
+  <!-- Timeline Lanes -->
+  <rect x="16" y="404" width="358" height="348" rx="10" fill="#181B20" stroke="#F5F5F0" stroke-opacity="0.08"/>
+  <text x="32" y="434" fill="#F5F5F0" font-family="JetBrains Mono, monospace" font-size="12">00:02:18  ·  Frame 138</text>
+  <rect x="32" y="460" width="326" height="24" rx="4" fill="#121214" stroke="#E2E4E9" stroke-opacity="0.35"/>
+  <rect x="32" y="496" width="290" height="24" rx="4" fill="#121214" stroke="#E2E4E9" stroke-opacity="0.25"/>
+  <rect x="32" y="532" width="260" height="24" rx="4" fill="#121214" stroke="#E2E4E9" stroke-opacity="0.25"/>
+</svg>

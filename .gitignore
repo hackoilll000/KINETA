@@ -1,0 +1,12 @@
+node_modules/
+build/
+dist/
+coverage/
+target/
+.kineta-cache/
+.DS_Store
+*.log
+.env*
+!.env.example
+output/*.mp4
+output/*.webm

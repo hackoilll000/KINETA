@@ -1,0 +1,463 @@
+{
+  "$schema": "../packages/kineta-schema/schema/kineta.schema.json",
+  "version": "1.0",
+  "meta": {
+    "title": "KINETA Flagship Showcase",
+    "author": "KINETA Open Source",
+    "description": "10-second 60fps reference scene combining 2D kinetic typography, 2.5D/2.7D frosted glass parallax cards, and a 3D metallic centerpiece under a unified camera & lighting rig.",
+    "seed": 1024
+  },
+  "canvas": {
+    "width": 1920,
+    "height": 1080,
+    "fps": 60,
+    "durationSeconds": 10,
+    "backgroundColor": "#121214",
+    "shutterAngle": 180,
+    "motionBlurSamples": 1
+  },
+  "camera": {
+    "position": [0, 40, 1180],
+    "target": [0, 0, 0],
+    "fov": 44,
+    "near": 10,
+    "far": 5000,
+    "dof": {
+      "enabled": true,
+      "focalDistance": 1180,
+      "aperture": 0.45,
+      "maxBlur": 8
+    },
+    "shake": {
+      "enabled": true,
+      "amplitude": 2.4,
+      "frequency": 1.8,
+      "seed": 77
+    },
+    "keyframes": [
+      {
+        "timeSec": 0,
+        "properties": {
+          "position": [0, 60, 1320],
+          "target": [0, 0, 0],
+          "fov": 46,
+          "focalDistance": 1320,
+          "aperture": 0.35
+        }
+      },
+      {
+        "timeSec": 3.2,
+        "easing": "power4.out",
+        "properties": {
+          "position": [-120, 20, 1020],
+          "target": [0, 0, 0],
+          "fov": 42,
+          "focalDistance": 1020,
+          "aperture": 0.55
+        }
+      },
+      {
+        "timeSec": 6.8,
+        "easing": "easeInOutCubic",
+        "properties": {
+          "position": [130, -15, 960],
+          "target": [0, 10, -20],
+          "fov": 40,
+          "focalDistance": 840,
+          "aperture": 0.65
+        }
+      },
+      {
+        "timeSec": 10,
+        "easing": "power4.inOut",
+        "properties": {
+          "position": [0, 0, 1120],
+          "target": [0, 0, 0],
+          "fov": 44,
+          "focalDistance": 1120,
+          "aperture": 0.3
+        }
+      }
+    ]
+  },
+  "lights": [
+    {
+      "id": "ambient-studio",
+      "type": "ambient",
+      "color": "#DCE2EE",
+      "intensity": 0.35
+    },
+    {
+      "id": "key-light",
+      "type": "directional",
+      "color": "#F5F5F0",
+      "intensity": 1.35,
+      "position": [420, 520, 680],
+      "castShadow": true
+    },
+    {
+      "id": "rim-light",
+      "type": "point",
+      "color": "#B8C2D4",
+      "intensity": 1.1,
+      "position": [-460, -240, -320]
+    }
+  ],
+  "audio": [
+    {
+      "id": "pulse-bed",
+      "name": "Deterministic Pulse Bed",
+      "startSec": 0,
+      "volume": 0.85,
+      "bpm": 120,
+      "markers": [
+        { "timeSec": 0.5, "label": "Downbeat 01", "word": "KINETA", "intensity": 0.9 },
+        { "timeSec": 2.0, "label": "Accent", "word": "UNIFIED", "intensity": 0.75 },
+        { "timeSec": 3.5, "label": "Rack Focus", "word": "DEPTH", "intensity": 1.0 },
+        { "timeSec": 5.5, "label": "Card Reveal", "word": "DETERMINISTIC", "intensity": 0.85 },
+        { "timeSec": 8.0, "label": "Resolve", "word": "ZERO DRIFT", "intensity": 0.95 }
+      ]
+    }
+  ],
+  "scenes": [
+    {
+      "id": "showcase-main",
+      "name": "Unified 2D / 2.5D / 3D Space",
+      "startSec": 0,
+      "endSec": 10,
+      "layers": [
+        {
+          "id": "bg-orbital-ring-outer",
+          "name": "Outer Spatial Ring (2D)",
+          "kind": "2d",
+          "startSec": 0,
+          "endSec": 10,
+          "opacity": 0.22,
+          "transform": {
+            "position": [0, 0, -340],
+            "rotation": [0, 0, 0],
+            "scale": [1, 1, 1]
+          },
+          "vector": {
+            "shape": "ring",
+            "radius": 420,
+            "innerRadius": 418,
+            "stroke": "#8E929B",
+            "strokeWidth": 1.5
+          },
+          "keyframes": [
+            { "timeSec": 0, "properties": { "scale": [0.7, 0.7, 1], "opacity": 0 } },
+            { "timeSec": 1.4, "easing": "power4.out", "properties": { "scale": [1, 1, 1], "opacity": 0.22 } },
+            { "timeSec": 10, "easing": "linear", "properties": { "rotation": [0, 0, 45], "opacity": 0.2 } }
+          ]
+        },
+        {
+          "id": "card-back-architecture",
+          "name": "Depth Plane Back (2.5D)",
+          "kind": "2.5d",
+          "planeType": "glassCard",
+          "startSec": 0.8,
+          "endSec": 10,
+          "width": 440,
+          "height": 230,
+          "cornerRadius": 16,
+          "parallaxFactor": 1.25,
+          "title": "PURE EVALUATION",
+          "subtitle": "evaluate(sceneGraph, frameIndex) -> RGBA",
+          "metricValue": "60.0 FPS",
+          "metricLabel": "DELTA CACHE READY",
+          "accentColor": "#E2E4E9",
+          "glass": {
+            "blur": 18,
+            "tint": "#181B20",
+            "opacity": 0.78,
+            "borderColor": "rgba(245, 245, 240, 0.14)",
+            "borderWidth": 1,
+            "bevelHighlight": 0.28
+          },
+          "shadow": {
+            "enabled": true,
+            "offsetX": 0,
+            "offsetY": 24,
+            "blur": 44,
+            "color": "rgba(0, 0, 0, 0.55)"
+          },
+          "transform": {
+            "position": [-410, 120, -140],
+            "rotation": [4, 14, 0],
+            "scale": [1, 1, 1]
+          },
+          "keyframes": [
+            {
+              "timeSec": 0.8,
+              "properties": {
+                "position": [-490, 180, -240],
+                "rotation": [8, 24, 0],
+                "opacity": 0
+              }
+            },
+            {
+              "timeSec": 2.4,
+              "easing": { "type": "spring", "mass": 1, "stiffness": 160, "damping": 20 },
+              "properties": {
+                "position": [-390, 115, -130],
+                "rotation": [3, 12, 0],
+                "opacity": 1
+              }
+            },
+            {
+              "timeSec": 7.5,
+              "easing": "easeInOutCubic",
+              "properties": {
+                "position": [-370, 95, -90],
+                "rotation": [-2, 8, 0],
+                "opacity": 1
+              }
+            }
+          ]
+        },
+        {
+          "id": "mesh-core-icosahedron",
+          "name": "Core Sculpture (3D)",
+          "kind": "3d",
+          "meshType": "icosahedron",
+          "radius": 145,
+          "segments": 0,
+          "startSec": 0,
+          "endSec": 10,
+          "material": {
+            "color": "#D6D9E0",
+            "metalness": 0.88,
+            "roughness": 0.22,
+            "emissive": "#E2E4E9",
+            "emissiveIntensity": 0.08,
+            "wireframe": true,
+            "wireframeColor": "rgba(245, 245, 240, 0.35)"
+          },
+          "transform": {
+            "position": [0, 10, 0],
+            "rotation": [18, 0, 10],
+            "scale": [1, 1, 1]
+          },
+          "keyframes": [
+            {
+              "timeSec": 0,
+              "properties": {
+                "scale": [0.4, 0.4, 0.4],
+                "rotation": [15, -40, 0],
+                "opacity": 0
+              }
+            },
+            {
+              "timeSec": 1.6,
+              "easing": "power4.out",
+              "properties": {
+                "scale": [1, 1, 1],
+                "rotation": [24, 65, 12],
+                "opacity": 1
+              }
+            },
+            {
+              "timeSec": 5.5,
+              "easing": "linear",
+              "properties": {
+                "scale": [1.08, 1.08, 1.08],
+                "rotation": [48, 220, 22],
+                "opacity": 1
+              }
+            },
+            {
+              "timeSec": 10,
+              "easing": "easeInOutCubic",
+              "properties": {
+                "scale": [1, 1, 1],
+                "rotation": [20, 380, 10],
+                "opacity": 1
+              }
+            }
+          ]
+        },
+        {
+          "id": "mesh-orbital-torus",
+          "name": "Orbital Torus Rig (3D)",
+          "kind": "3d",
+          "meshType": "torus",
+          "radius": 225,
+          "segments": 28,
+          "startSec": 0.4,
+          "endSec": 10,
+          "material": {
+            "color": "#8E929B",
+            "metalness": 0.72,
+            "roughness": 0.32,
+            "wireframe": false
+          },
+          "transform": {
+            "position": [0, 10, 0],
+            "rotation": [68, 24, 0],
+            "scale": [1, 1, 1]
+          },
+          "keyframes": [
+            { "timeSec": 0.4, "properties": { "scale": [0.6, 0.6, 0.6], "opacity": 0 } },
+            { "timeSec": 2.0, "easing": "easeOutExpo", "properties": { "scale": [1, 1, 1], "opacity": 0.92 } },
+            { "timeSec": 10, "easing": "linear", "properties": { "rotation": [76, 384, -25], "opacity": 0.92 } }
+          ]
+        },
+        {
+          "id": "card-front-telemetry",
+          "name": "Depth Plane Front (2.5D)",
+          "kind": "2.5d",
+          "planeType": "glassCard",
+          "startSec": 1.6,
+          "endSec": 10,
+          "width": 410,
+          "height": 210,
+          "cornerRadius": 16,
+          "parallaxFactor": 1.4,
+          "title": "UNIFIED COORDINATES",
+          "subtitle": "2D SDF · 2.5D Glass · 3D PBR Meshes",
+          "metricValue": "1920 × 1080",
+          "metricLabel": "ZERO-DRIFT PIPELINE",
+          "accentColor": "#F5F5F0",
+          "glass": {
+            "blur": 20,
+            "tint": "#181B20",
+            "opacity": 0.82,
+            "borderColor": "rgba(245, 245, 240, 0.16)",
+            "borderWidth": 1,
+            "bevelHighlight": 0.35
+          },
+          "shadow": {
+            "enabled": true,
+            "offsetX": 0,
+            "offsetY": 28,
+            "blur": 50,
+            "color": "rgba(0, 0, 0, 0.6)"
+          },
+          "transform": {
+            "position": [395, -110, 150],
+            "rotation": [-3, -14, 0],
+            "scale": [1, 1, 1]
+          },
+          "keyframes": [
+            {
+              "timeSec": 1.6,
+              "properties": {
+                "position": [480, -170, 260],
+                "rotation": [-8, -26, 0],
+                "opacity": 0
+              }
+            },
+            {
+              "timeSec": 3.2,
+              "easing": { "type": "cubic-bezier", "points": [0.16, 1, 0.3, 1] },
+              "properties": {
+                "position": [385, -105, 145],
+                "rotation": [-3, -13, 0],
+                "opacity": 1
+              }
+            },
+            {
+              "timeSec": 8.0,
+              "easing": "easeInOutCubic",
+              "properties": {
+                "position": [365, -90, 120],
+                "rotation": [2, -9, 0],
+                "opacity": 1
+              }
+            }
+          ]
+        },
+        {
+          "id": "hero-title-2d",
+          "name": "Hero Title (2D Kinetic)",
+          "kind": "2d",
+          "startSec": 0.5,
+          "endSec": 10,
+          "transform": {
+            "position": [0, 265, 220],
+            "rotation": [0, 0, 0],
+            "scale": [1, 1, 1]
+          },
+          "text": {
+            "content": "KINETA",
+            "fontFamily": "Plus Jakarta Sans",
+            "fontSize": 96,
+            "fontWeight": 700,
+            "letterSpacing": 14,
+            "align": "center",
+            "color": "#F5F5F0",
+            "staggerBy": "char",
+            "staggerDelaySec": 0.055,
+            "staggerDurationSec": 0.55,
+            "staggerOffsetY": 28
+          },
+          "keyframes": [
+            { "timeSec": 0.5, "properties": { "opacity": 0 } },
+            { "timeSec": 1.1, "easing": "power4.out", "properties": { "opacity": 1 } },
+            { "timeSec": 9.2, "properties": { "opacity": 1 } },
+            { "timeSec": 10, "easing": "easeInCubic", "properties": { "opacity": 0.85 } }
+          ]
+        },
+        {
+          "id": "subtitle-2d",
+          "name": "Subtitle (2D Word Stagger)",
+          "kind": "2d",
+          "startSec": 1.2,
+          "endSec": 10,
+          "transform": {
+            "position": [0, 336, 220],
+            "rotation": [0, 0, 0],
+            "scale": [1, 1, 1]
+          },
+          "text": {
+            "content": "Deterministic AI-Native Motion Engine",
+            "fontFamily": "DM Sans",
+            "fontSize": 26,
+            "fontWeight": 500,
+            "letterSpacing": 2,
+            "align": "center",
+            "color": "#8E929B",
+            "staggerBy": "word",
+            "staggerDelaySec": 0.09,
+            "staggerDurationSec": 0.45,
+            "staggerOffsetY": 16
+          },
+          "keyframes": [
+            { "timeSec": 1.2, "properties": { "opacity": 0 } },
+            { "timeSec": 1.9, "easing": "power4.out", "properties": { "opacity": 1 } }
+          ]
+        },
+        {
+          "id": "footer-rule-2d",
+          "name": "Bottom Spec Line (2D)",
+          "kind": "2d",
+          "startSec": 2.0,
+          "endSec": 10,
+          "transform": {
+            "position": [0, -340, 210],
+            "rotation": [0, 0, 0],
+            "scale": [1, 1, 1]
+          },
+          "text": {
+            "content": "2D VECTOR · 2.5D GLASS PARALLAX · 2.7D RACK FOCUS · 3D MESHES",
+            "fontFamily": "JetBrains Mono",
+            "fontSize": 18,
+            "fontWeight": 500,
+            "letterSpacing": 3,
+            "align": "center",
+            "color": "#E2E4E9",
+            "staggerBy": "word",
+            "staggerDelaySec": 0.04,
+            "staggerDurationSec": 0.4,
+            "staggerOffsetY": 10
+          },
+          "keyframes": [
+            { "timeSec": 2.0, "properties": { "opacity": 0 } },
+            { "timeSec": 2.8, "easing": "power4.out", "properties": { "opacity": 0.9 } }
+          ]
+        }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,6 @@
+{
+  "name": "KINETA",
+  "description": "Deterministic, AI-native unified 2D, 2.5D, 2.7D, and 3D motion graphics engine and studio.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

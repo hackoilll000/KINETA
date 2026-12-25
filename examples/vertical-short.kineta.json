@@ -1,0 +1,220 @@
+{
+  "$schema": "../packages/kineta-schema/schema/kineta.schema.json",
+  "version": "1.0",
+  "meta": {
+    "title": "KINETA Vertical Short",
+    "author": "KINETA Open Source",
+    "description": "8-second 9:16 mobile vertical motion graphics template with stacked 2.5D cards, kinetic captions, and a 3D octahedron.",
+    "seed": 4096
+  },
+  "canvas": {
+    "width": 1080,
+    "height": 1920,
+    "fps": 60,
+    "durationSeconds": 8,
+    "backgroundColor": "#121214",
+    "shutterAngle": 180,
+    "motionBlurSamples": 1
+  },
+  "camera": {
+    "position": [0, 30, 1450],
+    "target": [0, 0, 0],
+    "fov": 48,
+    "near": 10,
+    "far": 5000,
+    "dof": {
+      "enabled": true,
+      "focalDistance": 1450,
+      "aperture": 0.4,
+      "maxBlur": 6
+    },
+    "shake": {
+      "enabled": true,
+      "amplitude": 1.8,
+      "frequency": 2.0,
+      "seed": 19
+    },
+    "keyframes": [
+      {
+        "timeSec": 0,
+        "properties": { "position": [0, 80, 1580], "fov": 50 }
+      },
+      {
+        "timeSec": 3.5,
+        "easing": "power4.out",
+        "properties": { "position": [45, 0, 1320], "fov": 46 }
+      },
+      {
+        "timeSec": 8,
+        "easing": "easeInOutCubic",
+        "properties": { "position": [0, -20, 1400], "fov": 48 }
+      }
+    ]
+  },
+  "lights": [
+    {
+      "id": "ambient",
+      "type": "ambient",
+      "color": "#DCE2EE",
+      "intensity": 0.4
+    },
+    {
+      "id": "key",
+      "type": "directional",
+      "color": "#F5F5F0",
+      "intensity": 1.4,
+      "position": [320, 560, 620]
+    },
+    {
+      "id": "rim",
+      "type": "point",
+      "color": "#9AA3B5",
+      "intensity": 1.0,
+      "position": [-320, -340, -240]
+    }
+  ],
+  "audio": [
+    {
+      "id": "captions-sync",
+      "name": "Voiceover Timing",
+      "startSec": 0,
+      "bpm": 110,
+      "markers": [
+        { "timeSec": 0.4, "label": "Hook", "word": "AUTHOR", "intensity": 0.9 },
+        { "timeSec": 2.2, "label": "Beat 2", "word": "MOTION", "intensity": 0.8 },
+        { "timeSec": 4.4, "label": "Beat 3", "word": "IN JSON", "intensity": 1.0 }
+      ]
+    }
+  ],
+  "scenes": [
+    {
+      "id": "vertical-scene",
+      "name": "Mobile Vertical Story",
+      "startSec": 0,
+      "endSec": 8,
+      "layers": [
+        {
+          "id": "v-headline",
+          "name": "Vertical Title (2D)",
+          "kind": "2d",
+          "startSec": 0.2,
+          "endSec": 8,
+          "transform": {
+            "position": [0, 560, 120],
+            "rotation": [0, 0, 0],
+            "scale": [1, 1, 1]
+          },
+          "text": {
+            "content": "SCENE GRAPH MOTION",
+            "fontFamily": "Plus Jakarta Sans",
+            "fontSize": 64,
+            "fontWeight": 700,
+            "letterSpacing": 4,
+            "align": "center",
+            "color": "#F5F5F0",
+            "staggerBy": "word",
+            "staggerDelaySec": 0.11,
+            "staggerDurationSec": 0.5,
+            "staggerOffsetY": 26
+          }
+        },
+        {
+          "id": "v-octahedron",
+          "name": "Center Octahedron (3D)",
+          "kind": "3d",
+          "meshType": "octahedron",
+          "radius": 185,
+          "startSec": 0,
+          "endSec": 8,
+          "material": {
+            "color": "#E2E4E9",
+            "metalness": 0.9,
+            "roughness": 0.18,
+            "wireframe": true,
+            "wireframeColor": "rgba(245, 245, 240, 0.3)"
+          },
+          "transform": {
+            "position": [0, 120, 0],
+            "rotation": [12, 0, 0],
+            "scale": [1, 1, 1]
+          },
+          "keyframes": [
+            { "timeSec": 0, "properties": { "scale": [0.5, 0.5, 0.5], "rotation": [12, 0, 0], "opacity": 0 } },
+            { "timeSec": 1.2, "easing": "power4.out", "properties": { "scale": [1, 1, 1], "rotation": [24, 90, 8], "opacity": 1 } },
+            { "timeSec": 8, "easing": "linear", "properties": { "rotation": [36, 420, 16], "opacity": 1 } }
+          ]
+        },
+        {
+          "id": "v-card-1",
+          "name": "Spec Card Top (2.5D)",
+          "kind": "2.5d",
+          "planeType": "glassCard",
+          "startSec": 1.0,
+          "endSec": 8,
+          "width": 760,
+          "height": 230,
+          "cornerRadius": 20,
+          "parallaxFactor": 1.2,
+          "title": "MOBILE & TERMUX READY",
+          "subtitle": "Streaming frame pipe under 512 MB RAM",
+          "metricValue": "9:16 VERTICAL",
+          "metricLabel": "1080 × 1920 @ 60 FPS",
+          "accentColor": "#E2E4E9",
+          "glass": {
+            "blur": 18,
+            "tint": "#181B20",
+            "opacity": 0.84,
+            "borderColor": "rgba(245, 245, 240, 0.14)",
+            "borderWidth": 1,
+            "bevelHighlight": 0.3
+          },
+          "shadow": {
+            "enabled": true,
+            "offsetX": 0,
+            "offsetY": 24,
+            "blur": 44,
+            "color": "rgba(0, 0, 0, 0.55)"
+          },
+          "transform": {
+            "position": [0, -320, 110],
+            "rotation": [-4, 6, 0],
+            "scale": [1, 1, 1]
+          },
+          "keyframes": [
+            { "timeSec": 1.0, "properties": { "position": [0, -440, 190], "opacity": 0 } },
+            {
+              "timeSec": 2.4,
+              "easing": { "type": "spring", "mass": 1, "stiffness": 170, "damping": 21 },
+              "properties": { "position": [0, -310, 110], "opacity": 1 }
+            }
+          ]
+        },
+        {
+          "id": "v-caption-bottom",
+          "name": "Kinetic Caption (2D)",
+          "kind": "2d",
+          "startSec": 2.2,
+          "endSec": 8,
+          "transform": {
+            "position": [0, -640, 140],
+            "rotation": [0, 0, 0],
+            "scale": [1, 1, 1]
+          },
+          "text": {
+            "content": "OFFLINE · DETERMINISTIC · APACHE-2.0",
+            "fontFamily": "JetBrains Mono",
+            "fontSize": 24,
+            "fontWeight": 500,
+            "letterSpacing": 2,
+            "align": "center",
+            "color": "#8E929B",
+            "staggerBy": "char",
+            "staggerDelaySec": 0.025,
+            "staggerDurationSec": 0.35,
+            "staggerOffsetY": 12
+          }
+        }
+      ]
+    }
+  ]
+}

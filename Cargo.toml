@@ -1,0 +1,18 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/kineta-core",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+authors = ["KINETA Contributors"]
+repository = "https://github.com/kineta-engine/kineta"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true

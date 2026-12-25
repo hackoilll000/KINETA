@@ -1,0 +1,15 @@
+{
+  "name": "@kineta/mcp",
+  "version": "0.1.0",
+  "description": "Native Model Context Protocol (MCP) server for KINETA over stdio and HTTP.",
+  "type": "module",
+  "main": "./src/index.ts",
+  "types": "./src/index.ts",
+  "bin": {
+    "kineta-mcp": "./src/index.ts"
+  },
+  "scripts": {
+    "lint": "tsc --noEmit",
+    "build": "tsc"
+  }
+}

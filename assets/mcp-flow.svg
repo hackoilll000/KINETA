@@ -1,0 +1,42 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 280" width="1120" height="280" role="img" aria-label="KINETA AI Agent MCP Self-Inspection Flow">
+  <rect width="1120" height="280" rx="12" fill="#121214" stroke="#F5F5F0" stroke-opacity="0.08"/>
+  <text x="36" y="42" fill="#F5F5F0" font-family="Plus Jakarta Sans, sans-serif" font-size="18" font-weight="600">Native AI Agent Workflow via MCP</text>
+  <text x="36" y="64" fill="#8E929B" font-family="JetBrains Mono, monospace" font-size="12">Zero-hallucination scene authoring with visual frame self-inspection over stdio / HTTP</text>
+
+  <!-- Step 1 -->
+  <rect x="36" y="96" width="220" height="136" rx="10" fill="#181B20" stroke="#F5F5F0" stroke-opacity="0.14"/>
+  <text x="54" y="126" fill="#E2E4E9" font-family="JetBrains Mono, monospace" font-size="11">01 · AUTHOR</text>
+  <text x="54" y="154" fill="#F5F5F0" font-family="Plus Jakarta Sans, sans-serif" font-size="15" font-weight="600">AI Agent / LLM</text>
+  <text x="54" y="178" fill="#8E929B" font-family="DM Sans, sans-serif" font-size="12">Reads kineta_get_schema</text>
+  <text x="54" y="198" fill="#8E929B" font-family="DM Sans, sans-serif" font-size="12">Emits *.kineta.json</text>
+
+  <line x1="256" y1="164" x2="302" y2="164" stroke="#E2E4E9" stroke-opacity="0.55" stroke-width="1.5"/>
+  <polygon points="302,159 312,164 302,169" fill="#E2E4E9"/>
+
+  <!-- Step 2 -->
+  <rect x="312" y="96" width="220" height="136" rx="10" fill="#181B20" stroke="#F5F5F0" stroke-opacity="0.14"/>
+  <text x="330" y="126" fill="#E2E4E9" font-family="JetBrains Mono, monospace" font-size="11">02 · VALIDATE</text>
+  <text x="330" y="154" fill="#F5F5F0" font-family="Plus Jakarta Sans, sans-serif" font-size="15" font-weight="600">kineta_validate_scene</text>
+  <text x="330" y="178" fill="#8E929B" font-family="DM Sans, sans-serif" font-size="12">Exact JSON path errors</text>
+  <text x="330" y="198" fill="#8E929B" font-family="DM Sans, sans-serif" font-size="12">1-shot self-healing hints</text>
+
+  <line x1="532" y1="164" x2="578" y2="164" stroke="#E2E4E9" stroke-opacity="0.55" stroke-width="1.5"/>
+  <polygon points="578,159 588,164 578,169" fill="#E2E4E9"/>
+
+  <!-- Step 3 -->
+  <rect x="588" y="96" width="228" height="136" rx="10" fill="#181B20" stroke="#E2E4E9" stroke-opacity="0.45"/>
+  <text x="606" y="126" fill="#E2E4E9" font-family="JetBrains Mono, monospace" font-size="11">03 · INSPECT</text>
+  <text x="606" y="154" fill="#F5F5F0" font-family="Plus Jakarta Sans, sans-serif" font-size="15" font-weight="600">kineta_render_frame</text>
+  <text x="606" y="178" fill="#8E929B" font-family="DM Sans, sans-serif" font-size="12">Returns base64 PNG frame</text>
+  <text x="606" y="198" fill="#8E929B" font-family="DM Sans, sans-serif" font-size="12">Verifies layout &amp; contrast</text>
+
+  <line x1="816" y1="164" x2="862" y2="164" stroke="#E2E4E9" stroke-opacity="0.55" stroke-width="1.5"/>
+  <polygon points="862,159 872,164 862,169" fill="#E2E4E9"/>
+
+  <!-- Step 4 -->
+  <rect x="872" y="96" width="212" height="136" rx="10" fill="#181B20" stroke="#F5F5F0" stroke-opacity="0.14"/>
+  <text x="890" y="126" fill="#E2E4E9" font-family="JetBrains Mono, monospace" font-size="11">04 · RENDER</text>
+  <text x="890" y="154" fill="#F5F5F0" font-family="Plus Jakarta Sans, sans-serif" font-size="15" font-weight="600">kineta_render_video</text>
+  <text x="890" y="178" fill="#8E929B" font-family="DM Sans, sans-serif" font-size="12">Blake3 delta-cached MP4</text>
+  <text x="890" y="198" fill="#8E929B" font-family="DM Sans, sans-serif" font-size="12">Structured JSON result</text>
+</svg>

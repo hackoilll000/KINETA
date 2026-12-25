@@ -1,0 +1,57 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 340" width="1120" height="340" role="img" aria-label="KINETA 3-Tier Unified Rendering Architecture">
+  <rect width="1120" height="340" rx="12" fill="#121214" stroke="#F5F5F0" stroke-opacity="0.08"/>
+  <text x="36" y="42" fill="#F5F5F0" font-family="Plus Jakarta Sans, sans-serif" font-size="18" font-weight="600">3-Tier Adaptive Deterministic Pipeline</text>
+  <text x="36" y="64" fill="#8E929B" font-family="JetBrains Mono, monospace" font-size="12">evaluate(sceneGraph, frameIndex) -&gt; exact RGBA pixel buffer</text>
+
+  <!-- Stage 1 -->
+  <rect x="36" y="96" width="210" height="190" rx="10" fill="#181B20" stroke="#F5F5F0" stroke-opacity="0.12"/>
+  <text x="56" y="128" fill="#E2E4E9" font-family="JetBrains Mono, monospace" font-size="11">01 · SCENE DSL</text>
+  <text x="56" y="156" fill="#F5F5F0" font-family="Plus Jakarta Sans, sans-serif" font-size="16" font-weight="600">*.kineta.json</text>
+  <text x="56" y="184" fill="#8E929B" font-family="DM Sans, sans-serif" font-size="12">Draft 2020-12 Schema</text>
+  <text x="56" y="206" fill="#8E929B" font-family="DM Sans, sans-serif" font-size="12">Path-Aware Validator</text>
+  <text x="56" y="228" fill="#8E929B" font-family="DM Sans, sans-serif" font-size="12">2D + 2.5D + 3D Unified</text>
+  <text x="56" y="250" fill="#8E929B" font-family="DM Sans, sans-serif" font-size="12">Spring / Bezier / Power4</text>
+
+  <!-- Connector 1->2 -->
+  <line x1="246" y1="191" x2="294" y2="191" stroke="#E2E4E9" stroke-opacity="0.5" stroke-width="1.5"/>
+  <polygon points="294,186 304,191 294,196" fill="#E2E4E9" fill-opacity="0.6"/>
+
+  <!-- Stage 2 -->
+  <rect x="304" y="96" width="210" height="190" rx="10" fill="#181B20" stroke="#F5F5F0" stroke-opacity="0.12"/>
+  <text x="324" y="128" fill="#E2E4E9" font-family="JetBrains Mono, monospace" font-size="11">02 · EVALUATOR</text>
+  <text x="324" y="156" fill="#F5F5F0" font-family="Plus Jakarta Sans, sans-serif" font-size="16" font-weight="600">Pure Frame State</text>
+  <text x="324" y="184" fill="#8E929B" font-family="DM Sans, sans-serif" font-size="12">Camera Rig + DOF + Shake</text>
+  <text x="324" y="206" fill="#8E929B" font-family="DM Sans, sans-serif" font-size="12">Back-to-Front Z-Sort</text>
+  <text x="324" y="228" fill="#8E929B" font-family="DM Sans, sans-serif" font-size="12">Char/Word Staggering</text>
+  <text x="324" y="250" fill="#8E929B" font-family="DM Sans, sans-serif" font-size="12">Blake3 Frame Hash</text>
+
+  <!-- Connector 2->3 -->
+  <line x1="514" y1="191" x2="562" y2="191" stroke="#E2E4E9" stroke-opacity="0.5" stroke-width="1.5"/>
+  <polygon points="562,186 572,191 562,196" fill="#E2E4E9" fill-opacity="0.6"/>
+
+  <!-- Stage 3: 3 Tiers -->
+  <rect x="572" y="96" width="250" height="56" rx="8" fill="#181B20" stroke="#E2E4E9" stroke-opacity="0.45"/>
+  <text x="590" y="120" fill="#F5F5F0" font-family="Plus Jakarta Sans, sans-serif" font-size="13" font-weight="600">Tier 1 · WebGPU + WGSL</text>
+  <text x="590" y="138" fill="#8E929B" font-family="JetBrains Mono, monospace" font-size="11">Desktop &amp; Modern Mobile GPUs</text>
+
+  <rect x="572" y="163" width="250" height="56" rx="8" fill="#181B20" stroke="#F5F5F0" stroke-opacity="0.16"/>
+  <text x="590" y="187" fill="#F5F5F0" font-family="Plus Jakarta Sans, sans-serif" font-size="13" font-weight="600">Tier 2 · WebGL2 GLSL ES 3.00</text>
+  <text x="590" y="205" fill="#8E929B" font-family="JetBrains Mono, monospace" font-size="11">Universal Browser Compatibility</text>
+
+  <rect x="572" y="230" width="250" height="56" rx="8" fill="#181B20" stroke="#F5F5F0" stroke-opacity="0.16"/>
+  <text x="590" y="254" fill="#F5F5F0" font-family="Plus Jakarta Sans, sans-serif" font-size="13" font-weight="600">Tier 3 · CPU / Canvas2D Pipe</text>
+  <text x="590" y="272" fill="#8E929B" font-family="JetBrains Mono, monospace" font-size="11">Headless &amp; Android Termux ARM64</text>
+
+  <!-- Connector 3->4 -->
+  <line x1="822" y1="191" x2="870" y2="191" stroke="#E2E4E9" stroke-opacity="0.5" stroke-width="1.5"/>
+  <polygon points="870,186 880,191 870,196" fill="#E2E4E9" fill-opacity="0.6"/>
+
+  <!-- Stage 4 -->
+  <rect x="880" y="96" width="204" height="190" rx="10" fill="#181B20" stroke="#F5F5F0" stroke-opacity="0.12"/>
+  <text x="900" y="128" fill="#E2E4E9" font-family="JetBrains Mono, monospace" font-size="11">04 · OUTPUT PIPE</text>
+  <text x="900" y="156" fill="#F5F5F0" font-family="Plus Jakarta Sans, sans-serif" font-size="16" font-weight="600">FFmpeg / WebM</text>
+  <text x="900" y="184" fill="#8E929B" font-family="DM Sans, sans-serif" font-size="12">Streaming RGBA Stdin</text>
+  <text x="900" y="206" fill="#8E929B" font-family="DM Sans, sans-serif" font-size="12">H.264 / H.265 / VP9</text>
+  <text x="900" y="228" fill="#8E929B" font-family="DM Sans, sans-serif" font-size="12">Lossless PNG Frames</text>
+  <text x="900" y="250" fill="#8E929B" font-family="DM Sans, sans-serif" font-size="12">--max-memory-mb 512</text>
+</svg>

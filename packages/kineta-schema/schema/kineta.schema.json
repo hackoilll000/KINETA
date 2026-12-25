@@ -1,0 +1,254 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://kineta.dev/schemas/v1/kineta.schema.json",
+  "title": "KINETA Scene Graph Project",
+  "description": "Deterministic AI-native 2D/2.5D/2.7D/3D motion graphics scene graph DSL.",
+  "type": "object",
+  "required": ["version", "meta", "canvas", "camera", "lights", "scenes"],
+  "additionalProperties": true,
+  "properties": {
+    "$schema": { "type": "string" },
+    "version": { "type": "string", "const": "1.0" },
+    "meta": {
+      "type": "object",
+      "required": ["title"],
+      "properties": {
+        "title": { "type": "string", "minLength": 1 },
+        "author": { "type": "string" },
+        "description": { "type": "string" },
+        "seed": { "type": "integer" }
+      }
+    },
+    "canvas": {
+      "type": "object",
+      "required": ["width", "height", "fps", "durationSeconds", "backgroundColor"],
+      "properties": {
+        "width": { "type": "integer", "minimum": 64, "maximum": 7680 },
+        "height": { "type": "integer", "minimum": 64, "maximum": 4320 },
+        "fps": { "type": "number", "minimum": 1, "maximum": 240 },
+        "durationSeconds": { "type": "number", "exclusiveMinimum": 0, "maximum": 3600 },
+        "backgroundColor": { "type": "string", "pattern": "^#([0-9a-fA-F]{6}|[0-9a-fA-F]{8})$" },
+        "shutterAngle": { "type": "number", "minimum": 0, "maximum": 360 },
+        "motionBlurSamples": { "type": "integer", "minimum": 1, "maximum": 16 }
+      }
+    },
+    "camera": { "$ref": "#/$defs/cameraRig" },
+    "lights": {
+      "type": "array",
+      "minItems": 1,
+      "items": { "$ref": "#/$defs/lightRig" }
+    },
+    "audio": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/audioTrack" }
+    },
+    "scenes": {
+      "type": "array",
+      "minItems": 1,
+      "items": { "$ref": "#/$defs/scene" }
+    }
+  },
+  "$defs": {
+    "vec2": {
+      "type": "array",
+      "items": { "type": "number" },
+      "minItems": 2,
+      "maxItems": 2
+    },
+    "vec3": {
+      "type": "array",
+      "items": { "type": "number" },
+      "minItems": 3,
+      "maxItems": 3
+    },
+    "easing": {
+      "oneOf": [
+        {
+          "type": "string",
+          "enum": [
+            "linear",
+            "easeInCubic",
+            "easeOutCubic",
+            "easeInOutCubic",
+            "easeOutExpo",
+            "easeInOutExpo",
+            "power4.in",
+            "power4.out",
+            "power4.inOut",
+            "back.out"
+          ]
+        },
+        {
+          "type": "object",
+          "required": ["type", "points"],
+          "properties": {
+            "type": { "const": "cubic-bezier" },
+            "points": {
+              "type": "array",
+              "items": { "type": "number" },
+              "minItems": 4,
+              "maxItems": 4
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["type", "mass", "stiffness", "damping"],
+          "properties": {
+            "type": { "const": "spring" },
+            "mass": { "type": "number", "exclusiveMinimum": 0 },
+            "stiffness": { "type": "number", "exclusiveMinimum": 0 },
+            "damping": { "type": "number", "exclusiveMinimum": 0 },
+            "velocity": { "type": "number" }
+          }
+        }
+      ]
+    },
+    "transform3D": {
+      "type": "object",
+      "required": ["position", "rotation", "scale"],
+      "properties": {
+        "position": { "$ref": "#/$defs/vec3" },
+        "rotation": { "$ref": "#/$defs/vec3" },
+        "scale": { "$ref": "#/$defs/vec3" },
+        "anchor": { "$ref": "#/$defs/vec3" }
+      }
+    },
+    "keyframe": {
+      "type": "object",
+      "required": ["timeSec", "properties"],
+      "properties": {
+        "timeSec": { "type": "number", "minimum": 0 },
+        "easing": { "$ref": "#/$defs/easing" },
+        "properties": {
+          "type": "object",
+          "properties": {
+            "position": { "$ref": "#/$defs/vec3" },
+            "rotation": { "$ref": "#/$defs/vec3" },
+            "scale": { "$ref": "#/$defs/vec3" },
+            "opacity": { "type": "number", "minimum": 0, "maximum": 1 },
+            "blur": { "type": "number", "minimum": 0 },
+            "color": { "type": "string" },
+            "emissiveIntensity": { "type": "number", "minimum": 0 },
+            "textReveal": { "type": "number", "minimum": 0, "maximum": 1 },
+            "fov": { "type": "number", "minimum": 5, "maximum": 140 },
+            "focalDistance": { "type": "number", "exclusiveMinimum": 0 },
+            "aperture": { "type": "number", "minimum": 0 },
+            "target": { "$ref": "#/$defs/vec3" }
+          }
+        }
+      }
+    },
+    "cameraRig": {
+      "type": "object",
+      "required": ["position", "target", "fov"],
+      "properties": {
+        "position": { "$ref": "#/$defs/vec3" },
+        "target": { "$ref": "#/$defs/vec3" },
+        "fov": { "type": "number", "minimum": 5, "maximum": 140 },
+        "near": { "type": "number", "exclusiveMinimum": 0 },
+        "far": { "type": "number", "exclusiveMinimum": 0 },
+        "dof": {
+          "type": "object",
+          "required": ["enabled", "focalDistance", "aperture", "maxBlur"],
+          "properties": {
+            "enabled": { "type": "boolean" },
+            "focalDistance": { "type": "number", "exclusiveMinimum": 0 },
+            "aperture": { "type": "number", "minimum": 0 },
+            "maxBlur": { "type": "number", "minimum": 0 }
+          }
+        },
+        "shake": {
+          "type": "object",
+          "required": ["enabled", "amplitude", "frequency", "seed"],
+          "properties": {
+            "enabled": { "type": "boolean" },
+            "amplitude": { "type": "number", "minimum": 0 },
+            "frequency": { "type": "number", "minimum": 0 },
+            "seed": { "type": "integer" }
+          }
+        },
+        "keyframes": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/keyframe" }
+        }
+      }
+    },
+    "lightRig": {
+      "type": "object",
+      "required": ["id", "type", "color", "intensity"],
+      "properties": {
+        "id": { "type": "string", "minLength": 1 },
+        "type": { "type": "string", "enum": ["ambient", "directional", "point"] },
+        "color": { "type": "string" },
+        "intensity": { "type": "number", "minimum": 0 },
+        "position": { "$ref": "#/$defs/vec3" },
+        "castShadow": { "type": "boolean" }
+      }
+    },
+    "audioTrack": {
+      "type": "object",
+      "required": ["id", "name", "startSec"],
+      "properties": {
+        "id": { "type": "string", "minLength": 1 },
+        "name": { "type": "string" },
+        "src": { "type": "string" },
+        "startSec": { "type": "number", "minimum": 0 },
+        "volume": { "type": "number", "minimum": 0, "maximum": 2 },
+        "bpm": { "type": "number", "minimum": 20, "maximum": 300 },
+        "markers": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["timeSec", "label"],
+            "properties": {
+              "timeSec": { "type": "number", "minimum": 0 },
+              "label": { "type": "string" },
+              "word": { "type": "string" },
+              "intensity": { "type": "number", "minimum": 0, "maximum": 1 }
+            }
+          }
+        }
+      }
+    },
+    "layer": {
+      "type": "object",
+      "required": ["id", "name", "kind", "startSec", "endSec", "transform"],
+      "properties": {
+        "id": { "type": "string", "minLength": 1 },
+        "name": { "type": "string" },
+        "kind": { "type": "string", "enum": ["2d", "2.5d", "3d"] },
+        "startSec": { "type": "number", "minimum": 0 },
+        "endSec": { "type": "number", "exclusiveMinimum": 0 },
+        "visible": { "type": "boolean" },
+        "opacity": { "type": "number", "minimum": 0, "maximum": 1 },
+        "blendMode": { "type": "string", "enum": ["normal", "add", "screen", "multiply"] },
+        "transform": { "$ref": "#/$defs/transform3D" },
+        "keyframes": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/keyframe" }
+        }
+      }
+    },
+    "scene": {
+      "type": "object",
+      "required": ["id", "name", "startSec", "endSec", "layers"],
+      "properties": {
+        "id": { "type": "string", "minLength": 1 },
+        "name": { "type": "string" },
+        "startSec": { "type": "number", "minimum": 0 },
+        "endSec": { "type": "number", "exclusiveMinimum": 0 },
+        "backgroundColor": { "type": "string" },
+        "camera": { "$ref": "#/$defs/cameraRig" },
+        "lights": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/lightRig" }
+        },
+        "layers": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/layer" }
+        }
+      }
+    }
+  }
+}

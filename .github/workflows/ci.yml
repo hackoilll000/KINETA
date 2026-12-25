@@ -1,0 +1,59 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  typescript:
+    name: TypeScript & Studio Build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npm run lint
+      - run: npm run build
+
+  mcp-smoke:
+    name: MCP Server Smoke Test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: |
+          echo '{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}' | npx tsx packages/kineta-mcp/src/index.ts --kineta-mcp
+
+  rust:
+    name: Rust CLI (kineta-core)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - run: cargo clippy --manifest-path crates/kineta-core/Cargo.toml --all-targets -- -D warnings
+      - run: cargo test --manifest-path crates/kineta-core/Cargo.toml
+      - run: cargo run --manifest-path crates/kineta-core/Cargo.toml -- validate examples/showcase.kineta.json --json
+      - run: cargo run --manifest-path crates/kineta-core/Cargo.toml -- validate examples/vertical-short.kineta.json --json
+      - run: cargo run --manifest-path crates/kineta-core/Cargo.toml -- validate examples/tech-explainer.kineta.json --json
+
+  python-bridge:
+    name: Python Bridge Smoke Test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: |
+          echo '{"jsonrpc":"2.0","id":1,"method":"ping","params":{}}' | python3 plugins/kineta-bridge/kineta_bridge.py

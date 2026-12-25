@@ -1,0 +1,36 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 260" width="1120" height="260" role="img" aria-label="Blake3 Content-Hash Delta Rendering">
+  <rect width="1120" height="260" rx="12" fill="#121214" stroke="#F5F5F0" stroke-opacity="0.08"/>
+  <text x="36" y="42" fill="#F5F5F0" font-family="Plus Jakarta Sans, sans-serif" font-size="18" font-weight="600">Blake3 Content-Hash Delta Rendering</text>
+  <text x="36" y="64" fill="#8E929B" font-family="JetBrains Mono, monospace" font-size="12">Editing text at 04:02 invalidates only matching dirty hashes in .kineta-cache/</text>
+
+  <!-- Frame blocks -->
+  <g transform="translate(36, 98)" font-family="JetBrains Mono, monospace" font-size="11">
+    <rect x="0" y="0" width="150" height="96" rx="8" fill="#181B20" stroke="#F5F5F0" stroke-opacity="0.1"/>
+    <text x="16" y="28" fill="#8E929B">FRAMES 000–149</text>
+    <text x="16" y="52" fill="#F5F5F0">blake3: 9c41f0..</text>
+    <text x="16" y="76" fill="#8E929B">CACHE HIT · SKIP</text>
+
+    <rect x="172" y="0" width="150" height="96" rx="8" fill="#181B20" stroke="#F5F5F0" stroke-opacity="0.1"/>
+    <text x="188" y="28" fill="#8E929B">FRAMES 150–241</text>
+    <text x="188" y="52" fill="#F5F5F0">blake3: 3b72a8..</text>
+    <text x="188" y="76" fill="#8E929B">CACHE HIT · SKIP</text>
+
+    <rect x="344" y="0" width="176" height="96" rx="8" fill="#181B20" stroke="#E2E4E9" stroke-width="1.5"/>
+    <text x="360" y="28" fill="#E2E4E9">FRAMES 242–288</text>
+    <text x="360" y="52" fill="#F5F5F0">blake3: e904d2..</text>
+    <text x="360" y="76" fill="#E2E4E9">DIRTY · RE-RENDER</text>
+
+    <rect x="542" y="0" width="150" height="96" rx="8" fill="#181B20" stroke="#F5F5F0" stroke-opacity="0.1"/>
+    <text x="558" y="28" fill="#8E929B">FRAMES 289–599</text>
+    <text x="558" y="52" fill="#F5F5F0">blake3: 7a11c5..</text>
+    <text x="558" y="76" fill="#8E929B">CACHE HIT · SKIP</text>
+
+    <line x1="692" y1="48" x2="742" y2="48" stroke="#E2E4E9" stroke-opacity="0.5" stroke-width="1.5"/>
+    <polygon points="742,43 752,48 742,53" fill="#E2E4E9" fill-opacity="0.7"/>
+
+    <rect x="752" y="0" width="296" height="96" rx="8" fill="#181B20" stroke="#F5F5F0" stroke-opacity="0.18"/>
+    <text x="772" y="28" fill="#E2E4E9">FFMPEG STREAM OUTPUT</text>
+    <text x="772" y="52" fill="#F5F5F0">92% Frames Reused</text>
+    <text x="772" y="76" fill="#8E929B">Lossless RGBA Pipe -&gt; MP4</text>
+  </g>
+</svg>
