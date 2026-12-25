@@ -32,7 +32,13 @@ export function TopBar({
 }: TopBarProps) {
   return (
     <header className="h-14 shrink-0 px-4 lg:px-6 border-b border-[#F5F5F0]/[0.08] bg-[#121214] flex items-center justify-between gap-8">
-      <div className="flex items-center shrink-0">
+      <div className="flex items-center gap-2.5 shrink-0">
+        <img
+          src="/logo.jpg"
+          alt="KINETA Logo"
+          referrerPolicy="no-referrer"
+          className="w-7 h-7 rounded-md object-cover border border-[#F5F5F0]/15 shrink-0"
+        />
         <span className="font-display text-base font-bold tracking-[0.14em] text-[#F5F5F0] whitespace-nowrap shrink-0">
           KINETA
         </span>

@@ -1,0 +1,37 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256" role="img" aria-label="KINETA Icon">
+  <defs>
+    <radialGradient id="kinetaFavBg" cx="50%" cy="50%" r="58%">
+      <stop offset="0%" stop-color="#22262E" />
+      <stop offset="100%" stop-color="#121214" />
+    </radialGradient>
+    <linearGradient id="kinetaFavRibbon" x1="15%" y1="15%" x2="90%" y2="85%">
+      <stop offset="0%" stop-color="#F5F5F0" />
+      <stop offset="55%" stop-color="#E2E4E9" />
+      <stop offset="100%" stop-color="#9CA2AE" />
+    </linearGradient>
+  </defs>
+  <rect width="256" height="256" rx="52" fill="url(#kinetaFavBg)" />
+  <rect x="2" y="2" width="252" height="252" rx="50" fill="none" stroke="#F5F5F0" stroke-opacity="0.1" stroke-width="2" />
+  <g stroke="#E2E4E9" stroke-opacity="0.45" stroke-width="3.2" fill="none" stroke-linejoin="round">
+    <polygon points="128,36 206,81 206,175 128,220 50,175 50,81" />
+    <line x1="128" y1="36" x2="128" y2="220" stroke-opacity="0.22" />
+    <line x1="50" y1="81" x2="206" y2="175" stroke-opacity="0.22" />
+    <line x1="206" y1="81" x2="50" y2="175" stroke-opacity="0.22" />
+  </g>
+  <path
+    d="M128 46 C112 92 126 116 178 128 L218 128 L138 82 Z"
+    fill="url(#kinetaFavRibbon)"
+    opacity="0.92"
+  />
+  <path
+    d="M64 172 C108 172 134 152 178 128 L218 128 L138 174 Z"
+    fill="url(#kinetaFavRibbon)"
+  />
+  <polygon
+    points="118,92 198,128 118,164 136,128"
+    fill="#F5F5F0"
+    stroke="#121214"
+    stroke-width="3"
+    stroke-linejoin="round"
+  />
+</svg>

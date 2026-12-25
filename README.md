@@ -1,4 +1,8 @@
 <p align="center">
+  <img src="assets/logo.jpg" alt="KINETA Logo" width="120" />
+</p>
+
+<p align="center">
   <img src="assets/banner.svg" alt="KINETA Unified 2D / 2.5D / 2.7D / 3D Motion Engine" width="100%" />
 </p>
 
