@@ -1,12 +1,12 @@
-import { evaluateSceneFrame } from '../../kineta-schema/src/evaluator';
-import type {
-  EvaluatedFrame,
-  EvaluatedLayer,
-  KinetaProject,
-  Layer25D,
-  Layer2D,
-  Vec3,
-} from '../../kineta-schema/src/types';
+import {
+  evaluateSceneFrame,
+  type EvaluatedFrame,
+  type EvaluatedLayer,
+  type KinetaProject,
+  type Layer25D,
+  type Layer2D,
+  type Vec3,
+} from '@kineta/schema';
 import { render3DMeshSoftware } from './cpuFallback';
 import {
   mat4LookAt,
@@ -16,6 +16,7 @@ import {
   type Mat4,
 } from './math3d';
 import { WebGL2MeshPipeline } from './webgl2Pipeline';
+import { WebGPUMeshPipeline } from './webgpuPipeline';
 import type { RenderBackend } from './wgslShaders';
 
 export interface RenderOptions {
@@ -32,7 +33,7 @@ export interface RenderStats {
   contentHash: string;
   renderTimeMs: number;
   activeLayerCount: number;
-  backendUsed: 'webgpu-compat' | 'webgl2' | 'cpu';
+  backendUsed: 'webgpu' | 'webgl2' | 'cpu';
   evaluated: EvaluatedFrame;
 }
 
@@ -63,11 +64,17 @@ export class KinetaRenderer {
   private ctx: CanvasRenderingContext2D;
   private backdropCanvas: HTMLCanvasElement;
   private backdropCtx: CanvasRenderingContext2D;
+  private webgpuPipeline: WebGPUMeshPipeline;
   private webglPipeline: WebGL2MeshPipeline;
 
-  constructor(canvas: HTMLCanvasElement) {
+  constructor(
+    canvas: HTMLCanvasElement,
+    options: { preserveDrawingBuffer?: boolean } = {}
+  ) {
     this.targetCanvas = canvas;
-    const ctx = canvas.getContext('2d', { willReadFrequently: true });
+    const ctx = canvas.getContext('2d', {
+      willReadFrequently: options.preserveDrawingBuffer ?? false,
+    });
     if (!ctx) {
       throw new Error('KINETA: Unable to acquire 2D compositing context.');
     }
@@ -79,7 +86,10 @@ export class KinetaRenderer {
       throw new Error('KINETA: Unable to acquire offscreen backdrop context.');
     }
     this.backdropCtx = bCtx;
-    this.webglPipeline = new WebGL2MeshPipeline();
+    this.webgpuPipeline = new WebGPUMeshPipeline();
+    this.webglPipeline = new WebGL2MeshPipeline({
+      preserveDrawingBuffer: options.preserveDrawingBuffer ?? false,
+    });
   }
 
   public renderFrame(
@@ -148,14 +158,17 @@ export class KinetaRenderer {
     }
 
     const requestedBackend = options.backend ?? 'auto';
-    const useWebGL2 =
-      requestedBackend !== 'cpu' && this.webglPipeline.isAvailable();
+    const canWebGPU = this.webgpuPipeline.isAvailable();
+    const canWebGL2 = this.webglPipeline.isAvailable();
+
     const backendUsed: RenderStats['backendUsed'] =
       requestedBackend === 'cpu'
         ? 'cpu'
-        : useWebGL2
-          ? 'webgl2'
-          : 'cpu';
+        : (requestedBackend === 'auto' || requestedBackend === 'webgpu') && canWebGPU
+          ? 'webgpu'
+          : canWebGL2
+            ? 'webgl2'
+            : 'cpu';
 
     // Composite all depth-sorted layers in shared 3D space
     for (const evLayer of evaluated.layers) {
@@ -168,7 +181,20 @@ export class KinetaRenderer {
       }
 
       if (evLayer.kind === '3d') {
-        if (useWebGL2) {
+        if (backendUsed === 'webgpu') {
+          const gpuCanvas = this.webgpuPipeline.renderSingleMesh(
+            width,
+            height,
+            camera,
+            evaluated.lights,
+            evLayer
+          );
+          if (gpuCanvas) {
+            ctx.drawImage(gpuCanvas, 0, 0, width, height);
+          } else {
+            render3DMeshSoftware(ctx, width, height, camera, evaluated.lights, evLayer);
+          }
+        } else if (backendUsed === 'webgl2') {
           const glCanvas = this.webglPipeline.renderSingleMesh(
             width,
             height,
@@ -556,6 +582,7 @@ export class KinetaRenderer {
   }
 
   public dispose(): void {
+    this.webgpuPipeline.dispose();
     this.webglPipeline.dispose();
   }
 }

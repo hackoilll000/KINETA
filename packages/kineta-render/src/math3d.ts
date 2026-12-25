@@ -1,4 +1,4 @@
-import type { Mesh3DType, Vec3 } from '../../kineta-schema/src/types';
+import type { Mesh3DType, Vec3 } from '@kineta/schema';
 
 export type Mat4 = Float32Array;
 

@@ -90,7 +90,7 @@ export function ExportModal({
       role="dialog"
       aria-modal="true"
       aria-labelledby="export-modal-title"
-      className="fixed inset-0 z-50 bg-black/70 backdrop-blur-sm flex items-center justify-center p-4"
+      className="fixed inset-0 z-50 bg-black/80 flex items-center justify-center p-4"
     >
       <div className="w-full max-w-lg rounded-xl bg-[#181B20] border border-[#F5F5F0]/[0.12] shadow-2xl overflow-hidden">
         <div className="px-5 py-4 border-b border-[#F5F5F0]/[0.08] flex items-center justify-between">

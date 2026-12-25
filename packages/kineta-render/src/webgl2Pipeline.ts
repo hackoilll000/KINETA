@@ -1,4 +1,4 @@
-import type { EvaluatedCamera, EvaluatedLayer, LightRig, Vec3 } from '../../kineta-schema/src/types';
+import type { EvaluatedCamera, EvaluatedLayer, LightRig, Vec3 } from '@kineta/schema';
 import {
   getProceduralMesh,
   mat4FromTRS,
@@ -103,8 +103,10 @@ export class WebGL2MeshPipeline {
   private gl: WebGL2RenderingContext | null = null;
   private program: WebGLProgram | null = null;
   private contextLost = false;
+  private preserveDrawingBuffer: boolean;
 
-  constructor() {
+  constructor(options: { preserveDrawingBuffer?: boolean } = {}) {
+    this.preserveDrawingBuffer = options.preserveDrawingBuffer ?? false;
     this.canvas = document.createElement('canvas');
     this.canvas.addEventListener('webglcontextlost', (e) => {
       e.preventDefault();
@@ -126,7 +128,7 @@ export class WebGL2MeshPipeline {
       alpha: true,
       antialias: true,
       premultipliedAlpha: false,
-      preserveDrawingBuffer: true,
+      preserveDrawingBuffer: this.preserveDrawingBuffer,
     });
     if (!gl) return;
 

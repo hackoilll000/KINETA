@@ -19,6 +19,12 @@
     "paths": {
       "@/*": [
         "./*"
+      ],
+      "@kineta/schema": [
+        "./packages/kineta-schema/src/index.ts"
+      ],
+      "@kineta/render": [
+        "./packages/kineta-render/src/index.ts"
       ]
     },
     "allowImportingTsExtensions": true,

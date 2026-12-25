@@ -78,8 +78,8 @@ export function ViewportPane({
       aria-label="Unified Motion Viewport"
       className="relative flex-1 flex flex-col bg-[#121214] min-w-0 min-h-0 overflow-hidden"
     >
-      {/* Top Frosted Glass Viewport Controls */}
-      <div className="h-10 px-4 border-b border-[#F5F5F0]/[0.08] bg-[#181B20]/70 backdrop-blur-md flex items-center justify-between gap-4 shrink-0 z-10">
+      {/* Top Viewport Controls */}
+      <div className="h-10 px-4 border-b border-[#F5F5F0]/[0.08] bg-[#181B20]/90 flex items-center justify-between gap-4 shrink-0 z-10">
         <div className="flex items-center gap-2 text-xs text-[#8E929B] tabular-nums truncate">
           <span className="text-[#F5F5F0] font-medium whitespace-nowrap">
             {width} × {height}
@@ -106,7 +106,7 @@ export function ViewportPane({
             aria-label="Render backend"
             className="hidden sm:flex items-center bg-[#121214] rounded-md p-0.5 border border-[#F5F5F0]/[0.08]"
           >
-            {(['auto', 'webgl2', 'cpu'] as RenderBackend[]).map((tier) => (
+            {(['auto', 'webgpu', 'webgl2', 'cpu'] as RenderBackend[]).map((tier) => (
               <button
                 key={tier}
                 type="button"
@@ -195,16 +195,16 @@ export function ViewportPane({
           />
         </div>
 
-        {/* Floating Subtle Frosted Glass Camera Hint */}
+        {/* Floating Camera & Backend Overlay */}
         <div className="pointer-events-none absolute bottom-3 left-4 right-4 flex items-center justify-between text-[11px] text-[#8E929B] tabular-nums">
-          <div className="px-2.5 py-1 rounded-md bg-[#181B20]/75 backdrop-blur-md border border-[#F5F5F0]/[0.08] flex items-center gap-2">
+          <div className="px-2.5 py-1 rounded-md bg-[#181B20]/90 border border-[#F5F5F0]/[0.08] flex items-center gap-2">
             <Maximize2 className="w-3 h-3 text-[#E2E4E9]" aria-hidden="true" />
             <span>
               Drag to orbit · Frame {(renderStats?.frameIndex ?? 0) + 1} / {totalFrames}
             </span>
           </div>
           {renderStats && (
-            <div className="hidden sm:flex px-2.5 py-1 rounded-md bg-[#181B20]/75 backdrop-blur-md border border-[#F5F5F0]/[0.08] items-center gap-2">
+            <div className="hidden sm:flex px-2.5 py-1 rounded-md bg-[#181B20]/90 border border-[#F5F5F0]/[0.08] items-center gap-2">
               <span>{renderStats.backendUsed.toUpperCase()}</span>
               <span aria-hidden="true">·</span>
               <span>{renderStats.activeLayerCount} active layers</span>

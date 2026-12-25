@@ -4,9 +4,11 @@ import http from 'node:http';
 import path from 'node:path';
 import readline from 'node:readline';
 import { promisify } from 'node:util';
-import { evaluateSceneFrame } from '../../kineta-schema/src/evaluator';
-import type { KinetaProject } from '../../kineta-schema/src/types';
-import { validateKinetaProject } from '../../kineta-schema/src/validator';
+import {
+  evaluateSceneFrame,
+  validateKinetaProject,
+  type KinetaProject,
+} from '@kineta/schema';
 import { renderHeadlessPreviewRgba } from './headlessRenderer';
 import { encodeRgbaToPng } from './png';
 

@@ -1,5 +1,9 @@
-import { evaluateSceneFrame } from '../../kineta-schema/src/evaluator';
-import type { EvaluatedFrame, EvaluatedLayer, KinetaProject } from '../../kineta-schema/src/types';
+import {
+  evaluateSceneFrame,
+  type EvaluatedFrame,
+  type EvaluatedLayer,
+  type KinetaProject,
+} from '@kineta/schema';
 
 function parseHexRgba(hex: string | undefined, alphaMul = 1): [number, number, number, number] {
   const clean = (hex ?? '#121214').replace('#', '');

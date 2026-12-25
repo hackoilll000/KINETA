@@ -1,5 +1,4 @@
-import { getTotalFrameCount } from '../../kineta-schema/src/evaluator';
-import type { KinetaProject } from '../../kineta-schema/src/types';
+import { getTotalFrameCount, type KinetaProject } from '@kineta/schema';
 import { KinetaRenderer } from './renderer';
 import type { RenderBackend } from './wgslShaders';
 
@@ -37,7 +36,7 @@ export async function exportDeterministicWebM(
   const offscreen = document.createElement('canvas');
   offscreen.width = project.canvas.width;
   offscreen.height = project.canvas.height;
-  const renderer = new KinetaRenderer(offscreen);
+  const renderer = new KinetaRenderer(offscreen, { preserveDrawingBuffer: true });
 
   const mimeType = MediaRecorder.isTypeSupported('video/webm;codecs=vp9')
     ? 'video/webm;codecs=vp9'

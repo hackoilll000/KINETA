@@ -144,6 +144,52 @@ async fn main() -> ExitCode {
     }
 }
 
+fn resolve_mcp_entrypoint() -> Result<PathBuf> {
+    let candidates_in_root = |root: &std::path::Path| -> [PathBuf; 2] {
+        [
+            root.join("packages/kineta-mcp/dist/index.js"),
+            root.join("packages/kineta-mcp/src/index.ts"),
+        ]
+    };
+
+    if let Some(home) = std::env::var_os("KINETA_HOME") {
+        let home_path = PathBuf::from(home);
+        for direct in [
+            home_path.join("dist/index.js"),
+            home_path.join("packages/kineta-mcp/dist/index.js"),
+            home_path.join("packages/kineta-mcp/src/index.ts"),
+        ] {
+            if direct.is_file() {
+                return Ok(direct);
+            }
+        }
+    }
+
+    if let Ok(cwd) = std::env::current_dir() {
+        for dir in cwd.ancestors() {
+            for candidate in candidates_in_root(dir) {
+                if candidate.is_file() {
+                    return Ok(candidate);
+                }
+            }
+        }
+    }
+
+    if let Ok(exe) = std::env::current_exe() {
+        for dir in exe.ancestors() {
+            for candidate in candidates_in_root(dir) {
+                if candidate.is_file() {
+                    return Ok(candidate);
+                }
+            }
+        }
+    }
+
+    anyhow::bail!(
+        "Unable to locate kineta-mcp entrypoint. Set KINETA_HOME to the KINETA repository root or run from inside the workspace."
+    )
+}
+
 async fn run(cli: Cli) -> Result<ExitCode> {
     let json_mode = cli.json;
 
@@ -185,20 +231,32 @@ async fn run(cli: Cli) -> Result<ExitCode> {
         }
 
         Commands::Mcp { http, port } => {
-            let mut args = vec![
-                "packages/kineta-mcp/src/index.ts".to_string(),
-                "--kineta-mcp".to_string(),
-            ];
+            let entrypoint = resolve_mcp_entrypoint()?;
+            let is_js = entrypoint
+                .extension()
+                .and_then(|ext| ext.to_str())
+                .map(|ext| ext.eq_ignore_ascii_case("js") || ext.eq_ignore_ascii_case("mjs"))
+                .unwrap_or(false);
+
+            let mut cmd = if is_js {
+                StdCommand::new("node")
+            } else {
+                let mut tsx_cmd = StdCommand::new(if cfg!(windows) { "npx.cmd" } else { "npx" });
+                tsx_cmd.arg("tsx");
+                tsx_cmd
+            };
+
+            cmd.arg(&entrypoint).arg("--kineta-mcp");
             if http {
-                args.push("--http".to_string());
-                args.push("--port".to_string());
-                args.push(port.to_string());
+                cmd.arg("--http").arg("--port").arg(port.to_string());
             }
-            let status = StdCommand::new("npx")
-                .arg("tsx")
-                .args(&args)
-                .status()
-                .context("Failed to launch kineta-mcp via npx tsx")?;
+
+            let status = cmd.status().with_context(|| {
+                format!(
+                    "Failed to launch kineta-mcp from {}",
+                    entrypoint.display()
+                )
+            })?;
             return Ok(if status.success() {
                 ExitCode::SUCCESS
             } else {

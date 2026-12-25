@@ -1,8 +1,16 @@
 {
   "extends": "../../tsconfig.base.json",
   "compilerOptions": {
+    "composite": true,
     "outDir": "./dist",
-    "rootDir": "./src"
+    "rootDir": "./src",
+    "types": ["node"],
+    "paths": {
+      "@kineta/schema": ["../kineta-schema/src/index.ts"]
+    }
   },
+  "references": [
+    { "path": "../kineta-schema" }
+  ],
   "include": ["src/**/*.ts"]
 }

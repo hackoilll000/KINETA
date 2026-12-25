@@ -1,4 +1,4 @@
-import type { EvaluatedCamera, EvaluatedLayer, LightRig, Vec3 } from '../../kineta-schema/src/types';
+import type { EvaluatedCamera, EvaluatedLayer, LightRig, Vec3 } from '@kineta/schema';
 import {
   getProceduralMesh,
   mat4FromTRS,
