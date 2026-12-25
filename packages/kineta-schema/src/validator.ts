@@ -423,6 +423,87 @@ export function validateKinetaProject(input: unknown): ValidationResult {
     }
   }
 
+  for (const field of ['audioTracks', 'audio'] as const) {
+    const tracks = input[field];
+    if (tracks !== undefined) {
+      if (!Array.isArray(tracks)) {
+        issues.push({
+          path: field,
+          severity: 'error',
+          message: `${field} must be an array of audio track objects.`,
+          suggestion: `Set "${field}": [{ "id": "bgm", "src": "assets/audio/track.wav", "startSec": 0 }].`,
+        });
+      } else {
+        tracks.forEach((track, tIdx) => {
+          const tPath = `${field}[${tIdx}]`;
+          if (!isRecord(track) || typeof track.id !== 'string' || !track.id.trim()) {
+            issues.push({
+              path: `${tPath}.id`,
+              severity: 'error',
+              message: 'Audio track requires a non-empty id.',
+              suggestion: 'Set "id": "pulse-beat".',
+            });
+          } else {
+            if (track.src !== undefined && (typeof track.src !== 'string' || !track.src.trim())) {
+              issues.push({
+                path: `${tPath}.src`,
+                severity: 'error',
+                message: 'Audio track src must be a non-empty string when provided.',
+                suggestion: 'Set "src": "assets/audio/pulse-120bpm.wav" or omit src for marker-only tracks.',
+              });
+            }
+            if (!isFiniteNum(track.startSec) || track.startSec < 0) {
+              issues.push({
+                path: `${tPath}.startSec`,
+                severity: 'error',
+                message: 'Audio track startSec must be >= 0.',
+                suggestion: 'Set "startSec": 0.',
+              });
+            }
+            if (track.bpm !== undefined && (!isFiniteNum(track.bpm) || track.bpm <= 0)) {
+              issues.push({
+                path: `${tPath}.bpm`,
+                severity: 'error',
+                message: 'Audio track bpm must be > 0.',
+                suggestion: 'Set "bpm": 120.',
+              });
+            }
+          }
+        });
+      }
+    }
+  }
+
+  if (input.wordTimeline !== undefined) {
+    if (!Array.isArray(input.wordTimeline)) {
+      issues.push({
+        path: 'wordTimeline',
+        severity: 'error',
+        message: 'wordTimeline must be an array of word timing items.',
+        suggestion: 'Set "wordTimeline": [{ "word": "KINETA", "startSec": 0.2, "endSec": 1.0 }].',
+      });
+    } else {
+      input.wordTimeline.forEach((item, wIdx) => {
+        const wPath = `wordTimeline[${wIdx}]`;
+        if (!isRecord(item) || typeof item.word !== 'string' || !item.word.trim()) {
+          issues.push({
+            path: `${wPath}.word`,
+            severity: 'error',
+            message: 'Word timeline entry requires a non-empty word string.',
+            suggestion: 'Set "word": "KINETA".',
+          });
+        } else if (!isFiniteNum(item.startSec) || !isFiniteNum(item.endSec) || item.endSec <= item.startSec) {
+          issues.push({
+            path: `${wPath}.endSec`,
+            severity: 'error',
+            message: 'Word timeline endSec must be strictly greater than startSec.',
+            suggestion: 'Ensure startSec >= 0 and endSec > startSec.',
+          });
+        }
+      });
+    }
+  }
+
   if (input.captions !== undefined) {
     if (!isRecord(input.captions) || !VALID_CAPTION_STYLES.has(String(input.captions.style))) {
       issues.push({

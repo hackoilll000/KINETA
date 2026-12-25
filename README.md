@@ -21,9 +21,9 @@
 | **Unified 3D Coordinate Space** | 2D vector charts, code blocks & staggered typography, 2.5D frosted-glass parallax cards, 2.7D billboard stickman rigs with ground shadows, 3D meshes, and seeded particles share one virtual camera & lighting rig |
 | **Deterministic Physics (`@kineta/physics`)** | Fixed-timestep (`dt = 1/fps`) seeded rigid-body & mechanism solver (`spring`, `hinge`, `pendulum`, `gear`, `piston`) with 30-frame snapshot memoization for bit-identical scrubbing |
 | **Pure Deterministic Evaluation** | `evaluate(sceneGraph, frameIndex) -> exact RGBA buffer` with zero `Date.now()` or `requestAnimationFrame` drift |
-| **Audio-Reactive & Kinetic Captions** | BPM beat clocks, `wordTimeline` word-pop captions (`word-pop-stroke`, `subtitle-rail`, `editorial-box`), and `reactiveBindings` targeting scale, opacity, emissive glow, and camera shake |
+| **Audio-Reactive & Kinetic Captions** | BPM beat clocks, `wordTimeline` word-pop captions (`word-pop-stroke`, `subtitle-rail`, `editorial-box`), `reactiveBindings`, and optional Rust FFmpeg AAC muxing (`-c:a aac -ar 48000 -ac 2 -b:a 192k`) |
 | **Native MCP Server (`kineta-mcp`)** | Exposes schema, path-aware validator, Z-buffered + 5x7 bitmap-text `kineta_render_frame` (base64 PNGs for visual inspection), and video rendering |
-| **3-Tier Adaptive Rendering** | Tier 1: WebGPU/WGSL PBR (`navigator.gpu` + cached `GPUBuffer` meshes) · Tier 2: WebGL2 GLSL ES 3.00 · Tier 3: Z-buffered CPU software rasterizer |
+| **3-Tier Adaptive Rendering** | Tier 1: WebGPU/WGSL PBR (`navigator.gpu` + `wgslShaders.ts`) · Tier 2: WebGL2 GLSL ES 3.00 · Tier 3: Z-buffered CPU software rasterizer |
 | **Blake3 / FNV-1a Delta Cache** | Content-hashes active layers, camera rig, physics transforms, and uniforms in `.kineta-cache/` to skip unchanged frames |
 
 ---
@@ -77,12 +77,21 @@ kineta mcp --http --port 4177
 
 ---
 
+## Prerequisites
+
+- **Node.js `>= 20.19`** (required by Vite 8 & TypeScript workspaces)
+- **Optional for native CLI export:** Rust toolchain (`cargo`) + `ffmpeg` on `PATH`
+
+---
+
 ## Quick Start
 
 ### 1. Interactive Web Studio (Desktop & Mobile Browser)
 
 ```bash
 npm install
+npm run lint
+npm run verify
 npm run dev
 ```
 

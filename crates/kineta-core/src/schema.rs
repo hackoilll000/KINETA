@@ -238,6 +238,17 @@ pub struct CaptionsConfig {
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct AudioTrack {
+    pub id: String,
+    pub name: Option<String>,
+    pub src: Option<String>,
+    #[serde(rename = "startSec", default)]
+    pub start_sec: f64,
+    pub volume: Option<f64>,
+    pub bpm: Option<f64>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct Layer {
     pub id: String,
     pub name: String,
@@ -337,6 +348,9 @@ pub struct KinetaProject {
     pub camera: CameraRig,
     pub lights: Vec<LightRig>,
     pub physics: Option<PhysicsWorldConfig>,
+    pub audio: Option<Vec<AudioTrack>>,
+    #[serde(rename = "audioTracks")]
+    pub audio_tracks: Option<Vec<AudioTrack>>,
     #[serde(rename = "wordTimeline")]
     pub word_timeline: Option<Vec<WordTimelineItem>>,
     pub captions: Option<CaptionsConfig>,

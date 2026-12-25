@@ -13,7 +13,7 @@ use std::sync::Arc;
 use tokio::sync::Semaphore;
 
 use cache::DeltaCache;
-use ffmpeg::FfmpegPipe;
+use ffmpeg::{AudioMuxTrack, FfmpegPipe};
 use schema::{evaluate_frame, validate_project, KinetaProject};
 use software_render::render_frame_rgba_software;
 
@@ -411,12 +411,49 @@ async fn run(cli: Cli) -> Result<ExitCode> {
                 PresetArg::LowMem => "ultrafast",
                 PresetArg::Standard => "medium",
             };
+
+            let input_dir = input.parent().unwrap_or_else(|| std::path::Path::new("."));
+            let mut mux_tracks: Vec<AudioMuxTrack> = Vec::new();
+            let track_iter = project
+                .audio_tracks
+                .iter()
+                .flatten()
+                .chain(project.audio.iter().flatten());
+            for trk in track_iter {
+                let Some(src) = trk.src.as_deref() else {
+                    continue;
+                };
+                let raw_path = PathBuf::from(src);
+                let resolved = if raw_path.is_absolute() && raw_path.is_file() {
+                    Some(raw_path)
+                } else {
+                    let rel_input = input_dir.join(&raw_path);
+                    if rel_input.is_file() {
+                        Some(rel_input)
+                    } else if raw_path.is_file() {
+                        Some(raw_path)
+                    } else {
+                        None
+                    }
+                };
+                if let Some(path) = resolved {
+                    mux_tracks.push(AudioMuxTrack {
+                        path,
+                        start_sec: trk.start_sec.max(0.0),
+                        volume: trk.volume.unwrap_or(1.0),
+                    });
+                } else {
+                    eprintln!("WARN: skipping missing audio track '{}' ({})", trk.id, src);
+                }
+            }
+
             let mut pipe = FfmpegPipe::spawn(
                 project.canvas.width,
                 project.canvas.height,
                 project.canvas.fps,
                 &output,
                 ffmpeg_preset,
+                &mux_tracks,
             )
             .await?;
 

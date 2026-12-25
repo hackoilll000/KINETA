@@ -493,10 +493,21 @@ fn glyph_rows(ch: char) -> [u8; 7] {
         '8' => [0b01110, 0b10001, 0b10001, 0b01110, 0b10001, 0b10001, 0b01110],
         '9' => [0b01110, 0b10001, 0b10001, 0b01111, 0b00001, 0b00001, 0b01110],
         '.' => [0, 0, 0, 0, 0, 0b01100, 0b01100],
+        ',' => [0, 0, 0, 0, 0b00110, 0b00100, 0b01000],
         ':' => [0, 0b01100, 0b01100, 0, 0b01100, 0b01100, 0],
         '-' => [0, 0, 0, 0b11111, 0, 0, 0],
+        '+' => [0, 0b00100, 0b00100, 0b11111, 0b00100, 0b00100, 0],
         '/' => [0b00001, 0b00010, 0b00100, 0b00100, 0b01000, 0b10000, 0],
         '!' => [0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0, 0b00100],
+        '?' => [0b01110, 0b10001, 0b00010, 0b00100, 0b00100, 0, 0b00100],
+        '(' => [0b00010, 0b00100, 0b01000, 0b01000, 0b01000, 0b00100, 0b00010],
+        ')' => [0b01000, 0b00100, 0b00010, 0b00010, 0b00010, 0b00100, 0b01000],
+        '[' => [0b01110, 0b01000, 0b01000, 0b01000, 0b01000, 0b01000, 0b01110],
+        ']' => [0b01110, 0b00010, 0b00010, 0b00010, 0b00010, 0b00010, 0b01110],
+        '=' => [0, 0, 0b11111, 0, 0b11111, 0, 0],
+        '%' => [0b11001, 0b11010, 0b00100, 0b00100, 0b01011, 0b10011, 0],
+        '\'' => [0b00100, 0b00100, 0b01000, 0, 0, 0, 0],
+        '_' => [0, 0, 0, 0, 0, 0, 0b11111],
         _ => [0; 7],
     }
 }
@@ -655,55 +666,111 @@ pub fn render_frame_rgba_software(frame: &EvaluatedFrameState) -> Vec<u8> {
             "3d" => rasterize_3d_layer(&mut buf, &mut z_buf, frame, ev),
             "2.7d" => rasterize_27d_stickman(&mut buf, frame, ev),
             "2.5d" => {
-                if let Some((sx, sy, z)) = project_point(
-                    ev.position,
-                    frame.camera_pos,
-                    frame.camera_target,
-                    frame.camera_fov,
-                    frame.width,
-                    frame.height,
-                ) {
-                    let scale = (frame.height as f64 * 1.15) / z.max(120.0);
-                    let w = ev.layer.width.unwrap_or(400.0) * ev.scale[0] * scale;
-                    let h = ev.layer.height.unwrap_or(220.0) * ev.scale[1] * scale;
-                    draw_filled_rect(
-                        &mut buf,
+                let hw = ev.layer.width.unwrap_or(400.0) * ev.scale[0] * 0.5;
+                let hh = ev.layer.height.unwrap_or(220.0) * ev.scale[1] * 0.5;
+                let local_corners: [Vec3; 4] = [
+                    [-hw, hh, 0.0],
+                    [hw, hh, 0.0],
+                    [hw, -hh, 0.0],
+                    [-hw, -hh, 0.0],
+                ];
+                let mut screen_pts = Vec::with_capacity(4);
+                for lc in local_corners {
+                    let wp = transform_trs(lc, ev.position, ev.rotation, [1.0, 1.0, 1.0]);
+                    if let Some(sp) = project_point(
+                        wp,
+                        frame.camera_pos,
+                        frame.camera_target,
+                        frame.camera_fov,
                         frame.width,
                         frame.height,
-                        sx - w * 0.5,
-                        sy - h * 0.5,
-                        w,
-                        h,
-                        [24, 27, 32, (215.0 * ev.opacity) as u8],
-                        Some([245, 245, 240, (56.0 * ev.opacity) as u8]),
-                    );
-                    if let Some(mv) = ev.layer.metric_value.as_deref() {
-                        draw_bitmap_text(
-                            &mut buf,
-                            frame.width,
-                            frame.height,
-                            mv,
-                            sx,
-                            sy - h * 0.12,
-                            (18.0 * scale).max(8.0),
-                            [226, 228, 233, (255.0 * ev.opacity) as u8],
-                            true,
-                            None,
-                        );
+                    ) {
+                        screen_pts.push(sp);
                     }
-                    if let Some(title) = ev.layer.title.as_deref() {
-                        draw_bitmap_text(
-                            &mut buf,
-                            frame.width,
-                            frame.height,
-                            title,
-                            sx,
-                            sy + h * 0.2,
-                            (11.0 * scale).max(7.0),
-                            [245, 245, 240, (255.0 * ev.opacity) as u8],
-                            true,
-                            None,
-                        );
+                }
+                if screen_pts.len() == 4 {
+                    let c0 = screen_pts[0];
+                    let c1 = screen_pts[1];
+                    let c2 = screen_pts[2];
+                    let c3 = screen_pts[3];
+                    let fill_col = [24, 27, 32, (218.0 * ev.opacity) as u8];
+                    let border_col = [245, 245, 240, (64.0 * ev.opacity) as u8];
+                    let accent_col = parse_hex_rgba(
+                        ev.layer.accent_color.as_deref().unwrap_or("#E2E4E9"),
+                        ev.opacity,
+                    );
+
+                    rasterize_triangle_z(&mut buf, &mut z_buf, frame.width, frame.height, c0, c1, c2, fill_col);
+                    rasterize_triangle_z(&mut buf, &mut z_buf, frame.width, frame.height, c0, c2, c3, fill_col);
+
+                    draw_line_thick(&mut buf, frame.width, frame.height, c0.0, c0.1, c1.0, c1.1, 1.6, accent_col);
+                    draw_line_thick(&mut buf, frame.width, frame.height, c1.0, c1.1, c2.0, c2.1, 1.0, border_col);
+                    draw_line_thick(&mut buf, frame.width, frame.height, c2.0, c2.1, c3.0, c3.1, 1.0, border_col);
+                    draw_line_thick(&mut buf, frame.width, frame.height, c3.0, c3.1, c0.0, c0.1, 1.0, border_col);
+
+                    let card_px_w = (c1.0 - c0.0).hypot(c1.1 - c0.1);
+                    let card_px_h = (c3.0 - c0.0).hypot(c3.1 - c0.1);
+                    let text_scale = (card_px_h / 220.0).clamp(0.45, 1.6);
+                    let left_x = (c0.0 + c3.0) * 0.5 + 16.0 * text_scale;
+                    let top_y = (c0.1 + c1.1) * 0.5;
+
+                    if card_px_w > 40.0 {
+                        if let Some(ml) = ev.layer.metric_label.as_deref() {
+                            draw_bitmap_text(
+                                &mut buf,
+                                frame.width,
+                                frame.height,
+                                ml,
+                                left_x,
+                                top_y + 18.0 * text_scale,
+                                (9.0 * text_scale).max(7.0),
+                                [142, 146, 155, (255.0 * ev.opacity) as u8],
+                                false,
+                                None,
+                            );
+                        }
+                        if let Some(mv) = ev.layer.metric_value.as_deref() {
+                            draw_bitmap_text(
+                                &mut buf,
+                                frame.width,
+                                frame.height,
+                                mv,
+                                left_x,
+                                top_y + 38.0 * text_scale,
+                                (18.0 * text_scale).max(10.0),
+                                accent_col,
+                                false,
+                                None,
+                            );
+                        }
+                        if let Some(title) = ev.layer.title.as_deref() {
+                            draw_bitmap_text(
+                                &mut buf,
+                                frame.width,
+                                frame.height,
+                                title,
+                                left_x,
+                                top_y + card_px_h - 34.0 * text_scale,
+                                (11.0 * text_scale).max(8.0),
+                                [245, 245, 240, (255.0 * ev.opacity) as u8],
+                                false,
+                                None,
+                            );
+                        }
+                        if let Some(sub) = ev.layer.subtitle.as_deref() {
+                            draw_bitmap_text(
+                                &mut buf,
+                                frame.width,
+                                frame.height,
+                                sub,
+                                left_x,
+                                top_y + card_px_h - 16.0 * text_scale,
+                                (9.0 * text_scale).max(7.0),
+                                [142, 146, 155, (255.0 * ev.opacity) as u8],
+                                false,
+                                None,
+                            );
+                        }
                     }
                 }
             }
@@ -784,7 +851,82 @@ pub fn render_frame_rgba_software(frame: &EvaluatedFrameState) -> Vec<u8> {
                                 col,
                             );
                         }
-                    } else if let Some(txt) = &ev.layer.text {
+                    }
+                    if let Some(chart) = &ev.layer.chart {
+                        let cw = chart.width.unwrap_or(360.0) * scale;
+                        let ch = chart.height.unwrap_or(190.0) * scale;
+                        let x0 = sx - cw * 0.5;
+                        let y0 = sy - ch * 0.5;
+                        draw_filled_rect(
+                            &mut buf,
+                            frame.width,
+                            frame.height,
+                            x0,
+                            y0,
+                            cw,
+                            ch,
+                            [24, 27, 32, (230.0 * ev.opacity) as u8],
+                            Some([245, 245, 240, (50.0 * ev.opacity) as u8]),
+                        );
+                        if let Some(title) = chart.title.as_deref() {
+                            draw_bitmap_text(
+                                &mut buf,
+                                frame.width,
+                                frame.height,
+                                title,
+                                x0 + 16.0 * scale,
+                                y0 + 16.0 * scale,
+                                (10.0 * scale).max(7.0),
+                                [226, 228, 233, 255],
+                                false,
+                                None,
+                            );
+                        }
+                        let max_val = chart
+                            .max_value
+                            .unwrap_or_else(|| chart.data.iter().map(|d| d.value).fold(1.0_f64, f64::max));
+                        let prog = chart.animate_progress.unwrap_or(1.0).clamp(0.0, 1.0);
+                        let pad = 22.0 * scale;
+                        let plot_w = (cw - pad * 2.0).max(1.0);
+                        let plot_h = (ch - pad * 2.0 - 14.0 * scale).max(1.0);
+                        let base_y = y0 + ch - pad;
+
+                        if chart.chart_type == "bar" {
+                            let slot = plot_w / (chart.data.len().max(1) as f64);
+                            let bw = (slot * 0.56).max(6.0);
+                            for (idx, d) in chart.data.iter().enumerate() {
+                                let bh = ((d.value / max_val.max(0.001)) * plot_h * prog).max(2.0);
+                                let bx = x0 + pad + (idx as f64) * slot + (slot - bw) * 0.5;
+                                let col = parse_hex_rgba(
+                                    d.color.as_deref().unwrap_or("#E2E4E9"),
+                                    ev.opacity,
+                                );
+                                draw_filled_rect(&mut buf, frame.width, frame.height, bx, base_y - bh, bw, bh, col, None);
+                                draw_bitmap_text(
+                                    &mut buf,
+                                    frame.width,
+                                    frame.height,
+                                    &d.label,
+                                    bx + bw * 0.5,
+                                    base_y + 8.0 * scale,
+                                    (8.0 * scale).max(7.0),
+                                    [142, 146, 155, 255],
+                                    true,
+                                    None,
+                                );
+                            }
+                        } else if chart.data.len() >= 2 {
+                            let line_col = [226, 228, 233, (255.0 * ev.opacity) as u8];
+                            for i in 0..(chart.data.len() - 1) {
+                                let xa = x0 + pad + (i as f64 / (chart.data.len() - 1) as f64) * plot_w;
+                                let ya = base_y - (chart.data[i].value / max_val.max(0.001)) * plot_h * prog;
+                                let xb = x0 + pad + ((i + 1) as f64 / (chart.data.len() - 1) as f64) * plot_w;
+                                let yb = base_y - (chart.data[i + 1].value / max_val.max(0.001)) * plot_h * prog;
+                                draw_line_thick(&mut buf, frame.width, frame.height, xa, ya, xb, yb, 2.0, line_col);
+                            }
+                        }
+                    }
+                    if let Some(txt) = &ev.layer.text {
                         let font_px = (txt.font_size * 0.56 * ev.scale[0] * scale).max(8.0);
                         let col = parse_hex_rgba(&txt.color, ev.opacity);
                         draw_bitmap_text(
