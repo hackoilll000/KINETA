@@ -391,7 +391,17 @@ export default function App() {
 
       <footer className="h-7 px-4 border-t border-[#F5F5F0]/[0.08] bg-[#121214] flex items-center justify-between text-[11px] text-[#8E929B] shrink-0">
         <span>KINETA · Apache-2.0</span>
-        <span className="truncate">Credits · AYUSH MONDAL · YouTube: TRB FIREOPS</span>
+        <span className="truncate">
+          Credits · AYUSH MONDAL · YouTube:{' '}
+          <a
+            href="https://youtube.com/@trbfireops"
+            target="_blank"
+            rel="noopener noreferrer"
+            className="text-[#F5F5F0] hover:underline"
+          >
+            TRB FIREOPS
+          </a>
+        </span>
       </footer>
 
       <ExportModal

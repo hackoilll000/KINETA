@@ -229,7 +229,17 @@ export function ExportModal({
 
           <div className="pt-2 border-t border-[#F5F5F0]/[0.08] flex items-center justify-between text-[11px] text-[#8E929B]">
             <span>Credits</span>
-            <span className="text-[#F5F5F0]">AYUSH MONDAL · YouTube: TRB FIREOPS</span>
+            <span className="text-[#F5F5F0]">
+              AYUSH MONDAL · YouTube:{' '}
+              <a
+                href="https://youtube.com/@trbfireops"
+                target="_blank"
+                rel="noopener noreferrer"
+                className="text-[#E2E4E9] hover:underline"
+              >
+                TRB FIREOPS
+              </a>
+            </span>
           </div>
         </div>
       </div>

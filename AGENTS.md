@@ -26,5 +26,5 @@ This document defines the exact rules for AI agents authoring or repairing `*.ki
 
 ## Credits
 
-Created by **AYUSH MONDAL** · YouTube: **TRB FIREOPS**
+Created by **AYUSH MONDAL** · YouTube: [TRB FIREOPS](https://youtube.com/@trbfireops)
 

@@ -173,7 +173,17 @@ export function InspectorPane({
         <div className="space-y-1.5">
           <h2 className="text-xs font-medium text-[#F5F5F0]">Credits</h2>
           <p className="text-xs text-[#F5F5F0]">AYUSH MONDAL</p>
-          <p className="text-[11px] text-[#8E929B]">YouTube · TRB FIREOPS</p>
+          <p className="text-[11px] text-[#8E929B]">
+            YouTube ·{' '}
+            <a
+              href="https://youtube.com/@trbfireops"
+              target="_blank"
+              rel="noopener noreferrer"
+              className="text-[#E2E4E9] hover:underline"
+            >
+              TRB FIREOPS
+            </a>
+          </p>
         </div>
       </div>
     </aside>

@@ -114,6 +114,6 @@ See [`AGENTS.md`](AGENTS.md), [`SKILL.md`](SKILL.md), and [`ARCHITECTURE.md`](AR
 ## Credits
 
 - **Creator & Maintainer:** AYUSH MONDAL
-- **YouTube Channel:** TRB FIREOPS
+- **YouTube Channel:** [TRB FIREOPS](https://youtube.com/@trbfireops)
 - **License:** Apache-2.0
 

@@ -13,5 +13,5 @@ Thank you for contributing to KINETA!
 
 ## Credits
 
-Created and maintained by **AYUSH MONDAL** · YouTube: **TRB FIREOPS**
+Created and maintained by **AYUSH MONDAL** · YouTube: [TRB FIREOPS](https://youtube.com/@trbfireops)
 
