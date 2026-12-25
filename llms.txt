@@ -1,13 +1,14 @@
 # KINETA
-> Deterministic, offline-first 2D/2.5D/2.7D/3D motion graphics & video engine built for AI agents and creators (Apache-2.0).
+> Deterministic, offline-first 2D/2.5D/2.7D/3D/Particles motion graphics & video engine built for AI agents and creators (Apache-2.0).
 
 ## Key Files
 - Schema (Draft 2020-12): packages/kineta-schema/schema/kineta.schema.json
+- Deterministic Physics Solver: packages/kineta-physics/src/solver.ts
 - TypeScript Types & Evaluator: packages/kineta-schema/src/types.ts, packages/kineta-schema/src/evaluator.ts
 - Path-Aware Validator: packages/kineta-schema/src/validator.ts
-- Unified 3-Tier Renderer: packages/kineta-render/src/renderer.ts
+- Unified 3-Tier Renderer (WebGPU/WebGL2/CPU): packages/kineta-render/src/renderer.ts
 - Native MCP Server: packages/kineta-mcp/src/server.ts
-- Rust CLI & Blake3 Cache: crates/kineta-core/src/main.rs, crates/kineta-core/src/cache.rs
+- Rust CLI, Blake3 Cache & FFmpeg Muxer: crates/kineta-core/src/main.rs, crates/kineta-core/src/cache.rs, crates/kineta-core/src/ffmpeg.rs
 - Python JSON-RPC Bridge: plugins/kineta-bridge/kineta_bridge.py
-- Templates: examples/showcase.kineta.json, examples/vertical-short.kineta.json, examples/tech-explainer.kineta.json
+- Templates: examples/showcase.kineta.json, examples/physics-27d-showcase.kineta.json, examples/vertical-short.kineta.json, examples/tech-explainer.kineta.json
 - Agent Guides: AGENTS.md, SKILL.md

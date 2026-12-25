@@ -68,11 +68,11 @@ Connect any MCP-compatible agent (Cursor, Claude, Gemini CLI, Windsurf) directly
 }
 ```
 
-Or launch via the Rust CLI:
+Or launch via the Rust CLI (after `cargo build --release --manifest-path crates/kineta-core/Cargo.toml`):
 
 ```bash
-kineta mcp
-kineta mcp --http --port 4177
+./target/release/kineta mcp
+./target/release/kineta mcp --http --port 4177
 ```
 
 ---

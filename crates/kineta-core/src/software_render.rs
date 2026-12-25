@@ -182,11 +182,9 @@ fn draw_filled_rect(
     for y in y0.max(0)..y1.min(height as i32) {
         for x in x0.max(0)..x1.min(width as i32) {
             let is_edge = x == x0 || x == x1 - 1 || y == y0 || y == y1 - 1;
-            if is_edge {
-                if let Some(b_col) = border {
-                    blend_pixel(buf, width, height, x, y, b_col);
-                    continue;
-                }
+            if let Some(b_col) = border.filter(|_| is_edge) {
+                blend_pixel(buf, width, height, x, y, b_col);
+                continue;
             }
             blend_pixel(buf, width, height, x, y, fill);
         }

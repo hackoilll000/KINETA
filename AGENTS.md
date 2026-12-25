@@ -5,7 +5,7 @@ This document defines the exact rules for AI agents authoring or repairing `*.ki
 ## 1. Self-Inspection Workflow via MCP
 
 1. Call `kineta_get_schema` or read `packages/kineta-schema/schema/kineta.schema.json`.
-2. Author or modify a `*.kineta.json` scene (templates: `examples/showcase.kineta.json`, `examples/vertical-short.kineta.json`, `examples/tech-explainer.kineta.json`).
+2. Author or modify a `*.kineta.json` scene (templates: `examples/showcase.kineta.json`, `examples/physics-27d-showcase.kineta.json`, `examples/vertical-short.kineta.json`, `examples/tech-explainer.kineta.json`) using unified `2d`, `2.5d`, `2.7d`, `3d`, and `particles` layers, optional deterministic `physics`, and `captions`/`wordTimeline`.
 3. Call `kineta_validate_scene` to verify structure and fix any reported JSON path errors.
 4. Call `kineta_render_frame` at key timestamps to inspect the returned **base64 PNG** visually for framing, contrast, and Z-depth separation.
 5. Call `kineta_render_video` or run `kineta render <scene> -o out.mp4 --json`.

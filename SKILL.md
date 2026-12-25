@@ -2,8 +2,8 @@
 name: kineta-motion-engine
 description: >
   Author, validate, visually inspect, and render deterministic 2D, 2.5D, 2.7D,
-  and 3D motion graphics videos via *.kineta.json scenes, the native KINETA
-  MCP server, and the kineta CLI.
+  3D, and particle motion graphics videos via *.kineta.json scenes, the native
+  KINETA MCP server, and the kineta CLI.
 ---
 
 # KINETA Motion Engine Skill
@@ -26,7 +26,7 @@ description: >
 
 ## Recommended Agentic Authoring Loop
 
-1. Start from `examples/showcase.kineta.json`, `examples/vertical-short.kineta.json`, or `examples/tech-explainer.kineta.json`.
+1. Start from `examples/showcase.kineta.json`, `examples/physics-27d-showcase.kineta.json`, `examples/vertical-short.kineta.json`, or `examples/tech-explainer.kineta.json`.
 2. Call `kineta_validate_scene` to verify structure and fix any reported JSON paths.
 3. Call `kineta_render_frame` at key timestamps (e.g. intro, midpoint, outro) and visually verify framing, legibility, and depth separation.
 4. Trigger `kineta_render_video` or `kineta render` to produce the final deterministic output.
