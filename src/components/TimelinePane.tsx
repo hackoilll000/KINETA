@@ -40,7 +40,7 @@ export function TimelinePane({
   const duration = Math.max(0.1, project.canvas.durationSeconds);
   const fps = Math.max(1, project.canvas.fps);
   const layers = project.scenes[0]?.layers ?? [];
-  const audioMarkers = (project.audio ?? []).flatMap((track) =>
+  const audioMarkers = [...(project.audioTracks ?? []), ...(project.audio ?? [])].flatMap((track) =>
     (track.markers ?? []).map((m) => ({
       ...m,
       absTime: track.startSec + m.timeSec,

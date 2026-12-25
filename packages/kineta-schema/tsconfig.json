@@ -3,7 +3,13 @@
   "compilerOptions": {
     "composite": true,
     "outDir": "./dist",
-    "rootDir": "./src"
+    "rootDir": "./src",
+    "paths": {
+      "@kineta/physics": ["../kineta-physics/src/index.ts"]
+    }
   },
+  "references": [
+    { "path": "../kineta-physics" }
+  ],
   "include": ["src/**/*.ts"]
 }

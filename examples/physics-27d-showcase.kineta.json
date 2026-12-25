@@ -1,0 +1,321 @@
+{
+  "$schema": "../packages/kineta-schema/schema/kineta.schema.json",
+  "version": "1.0",
+  "meta": {
+    "title": "KINETA v0.2 Physics + 2.7D Unified Showcase",
+    "author": "AYUSH MONDAL · YouTube: TRB FIREOPS",
+    "description": "Demonstrates all 5 unified KINETA layer kinds (2D chart/headline, 2.5D parallax card, 2.7D stickman rig + ground shadow, 3D rigid-body physics cube + rotating torus, and deterministic sparks particles) with word-pop kinetic captions.",
+    "seed": 2026
+  },
+  "canvas": {
+    "width": 1920,
+    "height": 1080,
+    "fps": 60,
+    "durationSeconds": 8,
+    "backgroundColor": "#121214"
+  },
+  "physics": {
+    "enabled": true,
+    "gravity": [0, -980, 0],
+    "airDrag": 0.03,
+    "substeps": 4,
+    "floorY": -160,
+    "restitution": 0.76,
+    "seed": 1337
+  },
+  "camera": {
+    "position": [0, 80, 1080],
+    "target": [0, -20, 0],
+    "fov": 44,
+    "near": 10,
+    "far": 8000,
+    "rigMode": "orbit",
+    "orbitSpeedDegPerSec": 5,
+    "dof": {
+      "enabled": true,
+      "focalDistance": 1080,
+      "aperture": 0.3,
+      "maxBlur": 6
+    }
+  },
+  "lights": [
+    {
+      "id": "ambient",
+      "type": "ambient",
+      "color": "#B8C2D4",
+      "intensity": 0.42
+    },
+    {
+      "id": "key",
+      "type": "directional",
+      "color": "#F5F5F0",
+      "intensity": 1.35,
+      "position": [420, 560, 620]
+    },
+    {
+      "id": "rim",
+      "type": "point",
+      "color": "#F59E0B",
+      "intensity": 0.9,
+      "position": [-460, -180, -300]
+    }
+  ],
+  "audioTracks": [
+    {
+      "id": "pulse-beat",
+      "name": "Clockwork Pulse",
+      "src": "assets/audio/pulse-120bpm.wav",
+      "startSec": 0,
+      "bpm": 120,
+      "beatOffsetSec": 0,
+      "markers": [
+        { "timeSec": 0.5, "label": "Drop", "word": "PHYSICS", "intensity": 1.0 },
+        { "timeSec": 2.0, "label": "Impact", "word": "UNIFIED", "intensity": 0.95 },
+        { "timeSec": 4.0, "label": "Peak", "word": "DETERMINISTIC", "intensity": 1.0 }
+      ]
+    }
+  ],
+  "reactiveBindings": [
+    {
+      "source": "beat",
+      "targetLayerId": "hero-torus",
+      "property": "scale",
+      "strength": 0.08,
+      "decaySec": 0.22
+    },
+    {
+      "source": "wordPop",
+      "targetLayerId": "hero-torus",
+      "property": "emissiveIntensity",
+      "strength": 0.35,
+      "decaySec": 0.25
+    }
+  ],
+  "captions": {
+    "enabled": true,
+    "style": "word-pop-stroke",
+    "positionY": 0.87,
+    "fontSize": 48,
+    "highlightColor": "#E2E4E9",
+    "alertColor": "#F59E0B",
+    "wordTimeline": [
+      { "word": "DETERMINISTIC", "startSec": 0.2, "endSec": 1.1, "emphasis": "highlight" },
+      { "word": "PHYSICS", "startSec": 1.1, "endSec": 2.0, "emphasis": "alert" },
+      { "word": "MEETS", "startSec": 2.0, "endSec": 2.7, "emphasis": "normal" },
+      { "word": "2.7D", "startSec": 2.7, "endSec": 3.6, "emphasis": "highlight" },
+      { "word": "MOTION", "startSec": 3.6, "endSec": 4.6, "emphasis": "normal" },
+      { "word": "ZERO", "startSec": 4.6, "endSec": 5.4, "emphasis": "alert" },
+      { "word": "CLOUD", "startSec": 5.4, "endSec": 6.4, "emphasis": "highlight" },
+      { "word": "LOCK-IN", "startSec": 6.4, "endSec": 7.8, "emphasis": "normal" }
+    ]
+  },
+  "scenes": [
+    {
+      "id": "physics-27d-main",
+      "name": "Unified 5-Kind Physics Stage",
+      "startSec": 0,
+      "endSec": 8,
+      "layers": [
+        {
+          "id": "headline-2d",
+          "name": "2D Kinetic Headline",
+          "kind": "2d",
+          "startSec": 0,
+          "endSec": 8,
+          "transform": {
+            "position": [0, 290, 0],
+            "rotation": [0, 0, 0],
+            "scale": [1, 1, 1]
+          },
+          "text": {
+            "content": "KINETA V0.2 ENGINE",
+            "fontFamily": "Plus Jakarta Sans",
+            "fontSize": 64,
+            "fontWeight": 800,
+            "letterSpacing": 2,
+            "align": "center",
+            "color": "#F5F5F0",
+            "staggerBy": "word",
+            "staggerDelaySec": 0.08,
+            "staggerDurationSec": 0.45,
+            "staggerOffsetY": 24
+          }
+        },
+        {
+          "id": "telemetry-chart",
+          "name": "2D Frame Budget Chart",
+          "kind": "2d",
+          "startSec": 0,
+          "endSec": 8,
+          "transform": {
+            "position": [-430, -10, 40],
+            "rotation": [0, 0, 0],
+            "scale": [1, 1, 1]
+          },
+          "chart": {
+            "type": "bar",
+            "title": "FRAME BUDGET (MS)",
+            "width": 340,
+            "height": 190,
+            "maxValue": 16,
+            "data": [
+              { "label": "PHYS", "value": 1.4, "color": "#F59E0B" },
+              { "label": "SORT", "value": 0.6, "color": "#E2E4E9" },
+              { "label": "GPU", "value": 3.8, "color": "#F5F5F0" },
+              { "label": "HASH", "value": 0.4, "color": "#8E929B" }
+            ]
+          }
+        },
+        {
+          "id": "glass-hud",
+          "name": "2.5D Parallax Card",
+          "kind": "2.5d",
+          "planeType": "glassCard",
+          "startSec": 0,
+          "endSec": 8,
+          "width": 360,
+          "height": 200,
+          "cornerRadius": 16,
+          "metricLabel": "PHYSICS + 2.7D",
+          "metricValue": "60 FPS",
+          "title": "Seeded Solver",
+          "subtitle": "30-frame snapshots",
+          "accentColor": "#F59E0B",
+          "transform": {
+            "position": [420, 60, -70],
+            "rotation": [4, -18, 0],
+            "scale": [1, 1, 1]
+          },
+          "glass": {
+            "blur": 14,
+            "tint": "#181B20",
+            "opacity": 0.82,
+            "borderColor": "rgba(245, 245, 240, 0.16)",
+            "borderWidth": 1,
+            "bevelHighlight": 0.3
+          },
+          "shadow": {
+            "enabled": true,
+            "offsetX": 0,
+            "offsetY": 22,
+            "blur": 32,
+            "color": "rgba(0, 0, 0, 0.55)"
+          }
+        },
+        {
+          "id": "host-stickman",
+          "name": "2.7D Waving Stickman",
+          "kind": "2.7d",
+          "billboard": "cylindrical-y",
+          "castGroundShadow": true,
+          "groundY": -160,
+          "width": 140,
+          "height": 230,
+          "startSec": 0,
+          "endSec": 8,
+          "transform": {
+            "position": [-170, -52, 80],
+            "rotation": [0, 0, 0],
+            "scale": [1, 1, 1]
+          },
+          "rig": {
+            "type": "stickman",
+            "pose": "wave",
+            "expression": "happy",
+            "vestColor": "#F59E0B",
+            "helmetColor": "#E2E4E9",
+            "inkColor": "#F5F5F0",
+            "animSpeed": 1.1
+          },
+          "sprite": {
+            "label": "SITE LEAD",
+            "badgeColor": "#F59E0B"
+          }
+        },
+        {
+          "id": "physics-cube",
+          "name": "3D Bouncing Physics Cube",
+          "kind": "3d",
+          "meshType": "cube",
+          "radius": 68,
+          "startSec": 0,
+          "endSec": 8,
+          "transform": {
+            "position": [90, 180, 40],
+            "rotation": [18, 25, 10],
+            "scale": [1, 1, 1]
+          },
+          "physics": {
+            "bodyType": "dynamic",
+            "mass": 1.6,
+            "velocity": [65, 140, 0],
+            "angularVelocity": [45, 95, 30],
+            "restitution": 0.78,
+            "friction": 0.2,
+            "collider": "box"
+          },
+          "material": {
+            "color": "#F59E0B",
+            "metalness": 0.55,
+            "roughness": 0.26,
+            "emissiveIntensity": 0.1
+          }
+        },
+        {
+          "id": "hero-torus",
+          "name": "3D Reactive Torus",
+          "kind": "3d",
+          "meshType": "torus",
+          "radius": 185,
+          "segments": 32,
+          "startSec": 0,
+          "endSec": 8,
+          "transform": {
+            "position": [110, 10, -130],
+            "rotation": [62, -18, 0],
+            "scale": [1, 1, 1]
+          },
+          "material": {
+            "color": "#E2E4E9",
+            "metalness": 0.86,
+            "roughness": 0.2,
+            "emissiveIntensity": 0.12
+          },
+          "keyframes": [
+            {
+              "timeSec": 0,
+              "properties": { "rotation": [62, -18, 0] }
+            },
+            {
+              "timeSec": 8,
+              "easing": "linear",
+              "properties": { "rotation": [62, 342, 180] }
+            }
+          ]
+        },
+        {
+          "id": "sparks-vfx",
+          "name": "Deterministic Sparks VFX",
+          "kind": "particles",
+          "preset": "sparks",
+          "emitterPosition": [0, 0, 0],
+          "emitRate": 36,
+          "maxParticles": 120,
+          "lifetimeSec": 1.45,
+          "colorStart": "#F59E0B",
+          "colorEnd": "#E2E4E9",
+          "gravityScale": 0.8,
+          "wind": [24, 0, 0],
+          "seed": 2026,
+          "startSec": 0,
+          "endSec": 8,
+          "transform": {
+            "position": [110, -150, 35],
+            "rotation": [0, 0, 0],
+            "scale": [1, 1, 1]
+          }
+        }
+      ]
+    }
+  ]
+}

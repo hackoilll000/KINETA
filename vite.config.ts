@@ -13,6 +13,7 @@ export default defineConfig(() => {
       dedupe: ['react', 'react-dom'],
       alias: {
         '@': path.resolve(__dirname, '.'),
+        '@kineta/physics': path.resolve(__dirname, 'packages/kineta-physics/src/index.ts'),
         '@kineta/schema': path.resolve(__dirname, 'packages/kineta-schema/src/index.ts'),
         '@kineta/render': path.resolve(__dirname, 'packages/kineta-render/src/index.ts'),
       },

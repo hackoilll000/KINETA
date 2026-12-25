@@ -16,7 +16,7 @@
     "build": "vite build",
     "preview": "vite preview",
     "clean": "rm -rf dist packages/*/dist",
-    "lint": "tsc -b packages/kineta-schema packages/kineta-render packages/kineta-mcp && tsc --noEmit",
+    "lint": "tsc -b packages/kineta-physics packages/kineta-schema packages/kineta-render packages/kineta-mcp && tsc --noEmit",
     "verify": "tsx scripts/verify-determinism.ts"
   },
   "dependencies": {

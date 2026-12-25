@@ -1,3 +1,18 @@
+import type {
+  PhysicsJointConfig,
+  PhysicsWorldConfig,
+  RigidBodyConfig,
+} from '@kineta/physics';
+
+export type {
+  PhysicsBodyState,
+  PhysicsFrameSnapshot,
+  PhysicsJointConfig,
+  PhysicsJointType,
+  PhysicsWorldConfig,
+  RigidBodyConfig,
+} from '@kineta/physics';
+
 export type Vec2 = [number, number];
 export type Vec3 = [number, number, number];
 
@@ -69,12 +84,17 @@ export interface CameraShakeConfig {
   seed: number;
 }
 
+export type CameraRigMode = 'free' | 'orbit' | 'followLayer' | 'dollyZoom';
+
 export interface CameraRig {
   position: Vec3;
   target: Vec3;
   fov: number;
   near?: number;
   far?: number;
+  rigMode?: CameraRigMode;
+  followLayerId?: string;
+  orbitSpeedDegPerSec?: number;
   dof?: CameraDofConfig;
   shake?: CameraShakeConfig;
   keyframes?: LayerKeyframe[];
@@ -93,10 +113,12 @@ export interface LightRig {
 
 export type BlendMode = 'normal' | 'add' | 'screen' | 'multiply';
 
+export type LayerKind = '2d' | '2.5d' | '2.7d' | '3d' | 'particles';
+
 export interface BaseLayer {
   id: string;
   name: string;
-  kind: '2d' | '2.5d' | '3d';
+  kind: LayerKind;
   startSec: number;
   endSec: number;
   visible?: boolean;
@@ -104,6 +126,7 @@ export interface BaseLayer {
   blendMode?: BlendMode;
   transform: Transform3D;
   keyframes?: LayerKeyframe[];
+  physics?: RigidBodyConfig;
 }
 
 export type Shape2DType = 'rect' | 'circle' | 'ring' | 'line' | 'polygon' | 'svgPath';
@@ -139,10 +162,38 @@ export interface Vector2DConfig {
   sdfSoftness?: number;
 }
 
+export interface ChartDataPoint {
+  label: string;
+  value: number;
+  color?: string;
+}
+
+export interface Chart2DConfig {
+  type: 'bar' | 'line';
+  data: ChartDataPoint[];
+  animateProgress?: number;
+  maxValue?: number;
+  width?: number;
+  height?: number;
+  title?: string;
+}
+
+export interface CodeBlock2DConfig {
+  language: string;
+  code: string;
+  highlightLines?: number[];
+  revealProgress?: number;
+  width?: number;
+  height?: number;
+  fontSize?: number;
+}
+
 export interface Layer2D extends BaseLayer {
   kind: '2d';
   text?: Text2DConfig;
   vector?: Vector2DConfig;
+  chart?: Chart2DConfig;
+  codeBlock?: CodeBlock2DConfig;
 }
 
 export interface GlassConfig {
@@ -179,6 +230,49 @@ export interface Layer25D extends BaseLayer {
   shadow?: ShadowConfig;
 }
 
+export type StickmanPose =
+  | 'stand'
+  | 'walk'
+  | 'point'
+  | 'wave'
+  | 'shock'
+  | 'celebrate'
+  | 'drill';
+
+export type StickmanExpression =
+  | 'neutral'
+  | 'happy'
+  | 'serious'
+  | 'worried'
+  | 'shock';
+
+export interface StickmanRigConfig {
+  type: 'stickman';
+  pose: StickmanPose;
+  expression: StickmanExpression;
+  vestColor?: string;
+  helmetColor?: string;
+  inkColor?: string;
+  animSpeed?: number;
+}
+
+export interface Sprite27DConfig {
+  label?: string;
+  badgeColor?: string;
+  svgPath?: string;
+}
+
+export interface Layer27D extends BaseLayer {
+  kind: '2.7d';
+  billboard: 'full' | 'cylindrical-y' | 'none';
+  castGroundShadow?: boolean;
+  groundY?: number;
+  width?: number;
+  height?: number;
+  rig?: StickmanRigConfig;
+  sprite?: Sprite27DConfig;
+}
+
 export type Mesh3DType =
   | 'icosahedron'
   | 'octahedron'
@@ -208,7 +302,30 @@ export interface Layer3D extends BaseLayer {
   material: Material3DConfig;
 }
 
-export type KinetaLayer = Layer2D | Layer25D | Layer3D;
+export type ParticlePreset =
+  | 'sparks'
+  | 'smoke'
+  | 'gas-plume'
+  | 'confetti'
+  | 'shockwave'
+  | 'data-stream'
+  | 'rain';
+
+export interface ParticleLayer extends BaseLayer {
+  kind: 'particles';
+  preset: ParticlePreset;
+  emitterPosition: Vec3;
+  emitRate: number;
+  maxParticles: number;
+  lifetimeSec: number;
+  colorStart: string;
+  colorEnd: string;
+  gravityScale?: number;
+  wind?: Vec3;
+  seed: number;
+}
+
+export type KinetaLayer = Layer2D | Layer25D | Layer27D | Layer3D | ParticleLayer;
 
 export interface AudioMarker {
   timeSec: number;
@@ -219,12 +336,42 @@ export interface AudioMarker {
 
 export interface AudioTrack {
   id: string;
-  name: string;
+  name?: string;
   src?: string;
   startSec: number;
   volume?: number;
   bpm?: number;
+  beatOffsetSec?: number;
   markers?: AudioMarker[];
+}
+
+export type WordEmphasis = 'normal' | 'highlight' | 'alert';
+
+export interface WordTimelineItem {
+  word: string;
+  startSec: number;
+  endSec: number;
+  emphasis?: WordEmphasis;
+}
+
+export interface ReactiveBinding {
+  source: 'beat' | 'wordPop';
+  targetLayerId: string;
+  property: 'scale' | 'opacity' | 'emissiveIntensity' | 'cameraShake';
+  strength: number;
+  decaySec?: number;
+}
+
+export type CaptionStyle = 'word-pop-stroke' | 'subtitle-rail' | 'editorial-box';
+
+export interface CaptionsConfig {
+  enabled?: boolean;
+  style: CaptionStyle;
+  positionY?: number;
+  fontSize?: number;
+  highlightColor?: string;
+  alertColor?: string;
+  wordTimeline?: WordTimelineItem[];
 }
 
 export interface KinetaScene {
@@ -244,8 +391,8 @@ export interface CanvasConfig {
   fps: number;
   durationSeconds: number;
   backgroundColor: string;
-  shutterAngle?: number; // 0..360 degrees (180 = standard cinematic blur)
-  motionBlurSamples?: number; // 1..16
+  shutterAngle?: number;
+  motionBlurSamples?: number;
 }
 
 export interface ProjectMeta {
@@ -262,7 +409,12 @@ export interface KinetaProject {
   canvas: CanvasConfig;
   camera: CameraRig;
   lights: LightRig[];
+  physics?: PhysicsWorldConfig & { joints?: PhysicsJointConfig[] };
   audio?: AudioTrack[];
+  audioTracks?: AudioTrack[];
+  wordTimeline?: WordTimelineItem[];
+  reactiveBindings?: ReactiveBinding[];
+  captions?: CaptionsConfig;
   scenes: KinetaScene[];
 }
 
@@ -296,10 +448,37 @@ export interface EvaluatedGlyphState {
   offsetY: number;
 }
 
+export interface EvaluatedParticle {
+  id: number;
+  position: Vec3;
+  velocity: Vec3;
+  ageNorm: number; // 0..1
+  size: number;
+  opacity: number;
+  colorHex: string;
+  rotationDeg: number;
+}
+
+export interface EvaluatedCaptionWord {
+  word: string;
+  active: boolean;
+  popScale: number;
+  emphasis: WordEmphasis;
+}
+
+export interface EvaluatedCaptionState {
+  style: CaptionStyle;
+  words: EvaluatedCaptionWord[];
+  positionY: number;
+  fontSize: number;
+  highlightColor: string;
+  alertColor: string;
+}
+
 export interface EvaluatedLayer {
   id: string;
   name: string;
-  kind: '2d' | '2.5d' | '3d';
+  kind: LayerKind;
   layer: KinetaLayer;
   localTimeSec: number;
   normalizedTime: number;
@@ -312,6 +491,9 @@ export interface EvaluatedLayer {
   emissiveIntensityOverride?: number;
   textReveal: number;
   glyphs?: EvaluatedGlyphState[];
+  particles?: EvaluatedParticle[];
+  chartProgress?: number;
+  codeRevealProgress?: number;
   cameraDistance: number;
 }
 
@@ -328,5 +510,7 @@ export interface EvaluatedFrame {
   lights: LightRig[];
   layers: EvaluatedLayer[];
   activeMarkers: Array<{ trackId: string; label: string; word?: string; intensity: number }>;
+  activeCaption?: EvaluatedCaptionState;
+  physicsHash?: string;
   contentHash: string;
 }

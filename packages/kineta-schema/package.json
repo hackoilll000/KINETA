@@ -13,6 +13,9 @@
   },
   "scripts": {
     "lint": "tsc --noEmit",
-    "build": "tsc"
+    "build": "tsc -b"
+  },
+  "dependencies": {
+    "@kineta/physics": "*"
   }
 }

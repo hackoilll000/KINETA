@@ -1,15 +1,20 @@
+import { mulberry32, simulatePhysicsUpToFrame } from '@kineta/physics';
 import { evaluateEasing } from './easing';
 import type {
   CameraRig,
   EvaluatedCamera,
+  EvaluatedCaptionState,
   EvaluatedFrame,
   EvaluatedGlyphState,
   EvaluatedLayer,
+  EvaluatedParticle,
   KeyframePropertyMap,
   KinetaLayer,
   KinetaProject,
   LayerKeyframe,
+  ParticleLayer,
   Vec3,
+  WordTimelineItem,
 } from './types';
 
 function lerp(a: number, b: number, t: number): number {
@@ -20,8 +25,33 @@ function lerpVec3(a: Vec3, b: Vec3, t: number): Vec3 {
   return [lerp(a[0], b[0], t), lerp(a[1], b[1], t), lerp(a[2], b[2], t)];
 }
 
+function clamp01(v: number): number {
+  return Math.min(1, Math.max(0, v));
+}
+
+function parseHexColorRgb(hex: string): [number, number, number] {
+  const clean = hex.replace('#', '');
+  if (clean.length >= 6) {
+    return [
+      parseInt(clean.slice(0, 2), 16) || 245,
+      parseInt(clean.slice(2, 4), 16) || 245,
+      parseInt(clean.slice(4, 6), 16) || 240,
+    ];
+  }
+  return [245, 245, 240];
+}
+
+function lerpHexColor(hexA: string, hexB: string, t: number): string {
+  const [r1, g1, b1] = parseHexColorRgb(hexA);
+  const [r2, g2, b2] = parseHexColorRgb(hexB);
+  const r = Math.round(lerp(r1, r2, t)).toString(16).padStart(2, '0');
+  const g = Math.round(lerp(g1, g2, t)).toString(16).padStart(2, '0');
+  const b = Math.round(lerp(b1, b2, t)).toString(16).padStart(2, '0');
+  return `#${r}${g}${b}`;
+}
+
 /**
- * Deterministic 32-bit FNV-1a hash + avalanche mixer for seeded noise and content-addressable frame caching.
+ * Deterministic 64-bit FNV-1a hash + avalanche mixer for seeded noise and content-addressable frame caching.
  */
 export function fnv1aHash64Hex(input: string): string {
   let h1 = 0x811c9dc5;
@@ -99,11 +129,95 @@ function interpolateProperty<K extends keyof KeyframePropertyMap>(
   return fallback;
 }
 
-function evaluateCameraRig(rig: CameraRig, timeSec: number): EvaluatedCamera {
+function evaluateBeatPulse(project: KinetaProject, timeSec: number, decaySec: number): number {
+  const tracks = [...(project.audioTracks ?? []), ...(project.audio ?? [])];
+  let bestPulse = 0;
+  for (const track of tracks) {
+    if (!track.bpm || track.bpm <= 0) continue;
+    const offset = track.beatOffsetSec ?? 0;
+    const localT = timeSec - track.startSec - offset;
+    if (localT < 0) continue;
+    const period = 60 / track.bpm;
+    const sinceBeat = localT % period;
+    const pulse = Math.exp(-sinceBeat / Math.max(0.03, decaySec));
+    if (pulse > bestPulse) bestPulse = pulse;
+  }
+  return bestPulse;
+}
+
+function evaluateWordPopPulse(
+  words: WordTimelineItem[],
+  timeSec: number,
+  decaySec: number
+): number {
+  let best = 0;
+  for (const w of words) {
+    if (timeSec < w.startSec) continue;
+    const dt = timeSec - w.startSec;
+    if (dt > decaySec * 4) continue;
+    const emphasisMult = w.emphasis === 'alert' ? 1.35 : w.emphasis === 'highlight' ? 1.15 : 1.0;
+    const pulse = Math.exp(-dt / Math.max(0.03, decaySec)) * emphasisMult;
+    if (pulse > best) best = pulse;
+  }
+  return Math.min(1.5, best);
+}
+
+function evaluateCameraRig(
+  rig: CameraRig,
+  timeSec: number,
+  layerPositions: Map<string, Vec3>,
+  reactiveShakeBoost: number
+): EvaluatedCamera {
   const kfs = rig.keyframes;
-  const position = interpolateProperty(kfs, timeSec, 'position', rig.position, lerpVec3);
-  const target = interpolateProperty(kfs, timeSec, 'target', rig.target, lerpVec3);
-  const fov = interpolateProperty(kfs, timeSec, 'fov', rig.fov, lerp);
+  let position = interpolateProperty(kfs, timeSec, 'position', rig.position, lerpVec3);
+  let target = interpolateProperty(kfs, timeSec, 'target', rig.target, lerpVec3);
+  let fov = interpolateProperty(kfs, timeSec, 'fov', rig.fov, lerp);
+
+  const rigMode = rig.rigMode ?? 'free';
+  if (rigMode === 'orbit') {
+    const degPerSec = rig.orbitSpeedDegPerSec ?? 16;
+    const theta = ((degPerSec * timeSec) * Math.PI) / 180;
+    const dx = position[0] - target[0];
+    const dz = position[2] - target[2];
+    const cosT = Math.cos(theta);
+    const sinT = Math.sin(theta);
+    position = [
+      target[0] + dx * cosT + dz * sinT,
+      position[1],
+      target[2] - dx * sinT + dz * cosT,
+    ];
+  } else if (rigMode === 'followLayer' && rig.followLayerId) {
+    const tracked = layerPositions.get(rig.followLayerId);
+    if (tracked) {
+      const offset: Vec3 = [
+        position[0] - target[0],
+        position[1] - target[1],
+        position[2] - target[2],
+      ];
+      target = [...tracked];
+      position = [
+        tracked[0] + offset[0],
+        tracked[1] + offset[1],
+        tracked[2] + offset[2],
+      ];
+    }
+  } else if (rigMode === 'dollyZoom') {
+    const dx = position[0] - target[0];
+    const dy = position[1] - target[1];
+    const dz = position[2] - target[2];
+    const baseDist = Math.max(80, Math.hypot(dx, dy, dz));
+    const zoomFactor = 1 + 0.35 * Math.sin(timeSec * 0.8);
+    const newDist = baseDist * zoomFactor;
+    const halfFovRad = (fov * Math.PI) / 360;
+    const frustumHalfHeight = Math.tan(halfFovRad) * baseDist;
+    fov = Math.max(12, Math.min(110, (Math.atan(frustumHalfHeight / newDist) * 360) / Math.PI));
+    const scale = newDist / baseDist;
+    position = [
+      target[0] + dx * scale,
+      target[1] + dy * scale,
+      target[2] + dz * scale,
+    ];
+  }
 
   const baseDof = rig.dof ?? {
     enabled: false,
@@ -122,10 +236,10 @@ function evaluateCameraRig(rig: CameraRig, timeSec: number): EvaluatedCamera {
   const aperture = interpolateProperty(kfs, timeSec, 'aperture', baseDof.aperture, lerp);
 
   let shakeOffset: Vec3 = [0, 0, 0];
-  if (rig.shake?.enabled && rig.shake.amplitude > 0) {
-    const freq = rig.shake.frequency || 2.5;
-    const amp = rig.shake.amplitude;
-    const seed = rig.shake.seed || 42;
+  const amp = (rig.shake?.enabled ? rig.shake.amplitude : 0) + reactiveShakeBoost;
+  if (amp > 0.001) {
+    const freq = rig.shake?.frequency || 3.2;
+    const seed = rig.shake?.seed || 42;
     shakeOffset = [
       deterministicNoise1D(seed + 11, timeSec * freq) * amp,
       deterministicNoise1D(seed + 37, timeSec * freq * 1.13) * amp,
@@ -215,6 +329,155 @@ function evaluateStaggeredText(
   return { reveal: avg, glyphs };
 }
 
+function evaluateParticles(
+  layer: ParticleLayer,
+  emitterWorldPos: Vec3,
+  localTimeSec: number
+): EvaluatedParticle[] {
+  const maxP = Math.max(1, Math.min(500, Math.floor(layer.maxParticles)));
+  const emitRate = Math.max(0.5, layer.emitRate);
+  const lifetime = Math.max(0.1, layer.lifetimeSec);
+  const gravScale = layer.gravityScale ?? (layer.preset === 'smoke' || layer.preset === 'gas-plume' ? -0.22 : layer.preset === 'rain' ? 1.4 : 0.65);
+  const wind = layer.wind ?? [0, 0, 0];
+  const baseGravity = -520 * gravScale;
+
+  const totalEmitted = Math.floor(localTimeSec * emitRate) + 1;
+  const startIdx = Math.max(0, totalEmitted - maxP);
+  const out: EvaluatedParticle[] = [];
+
+  for (let i = startIdx; i < totalEmitted; i++) {
+    const spawnSec = i / emitRate;
+    const age = localTimeSec - spawnSec;
+    if (age < 0 || age > lifetime) continue;
+
+    const ageNorm = age / lifetime;
+    const rng = mulberry32((layer.seed ^ Math.imul(i + 1, 0x9e3779b1)) >>> 0);
+    const u1 = rng();
+    const u2 = rng();
+    const u3 = rng();
+    const u4 = rng();
+
+    let vx = (u1 - 0.5) * 160;
+    let vy = 120 + u2 * 180;
+    let vz = (u3 - 0.5) * 160;
+    let ox = (u4 - 0.5) * 18;
+    let oy = 0;
+    let oz = (rng() - 0.5) * 18;
+    let size = 6 + u4 * 6;
+
+    switch (layer.preset) {
+      case 'sparks':
+        vx = (u1 - 0.5) * 320;
+        vy = 140 + u2 * 260;
+        vz = (u3 - 0.5) * 260;
+        size = (5 + u4 * 5) * (1 - ageNorm * 0.55);
+        break;
+      case 'smoke':
+      case 'gas-plume':
+        vx = (u1 - 0.5) * 70;
+        vy = 90 + u2 * 110;
+        vz = (u3 - 0.5) * 70;
+        size = (16 + u4 * 18) * (0.65 + ageNorm * 1.45);
+        break;
+      case 'confetti':
+        vx = (u1 - 0.5) * 240;
+        vy = 180 + u2 * 220;
+        vz = (u3 - 0.5) * 220;
+        size = 8 + u4 * 6;
+        break;
+      case 'shockwave': {
+        const ang = u1 * Math.PI * 2;
+        const speed = 260 + u2 * 80;
+        vx = Math.cos(ang) * speed;
+        vy = (u3 - 0.5) * 24;
+        vz = Math.sin(ang) * speed;
+        size = 10 + ageNorm * 16;
+        break;
+      }
+      case 'data-stream':
+        ox = (u1 - 0.5) * 420;
+        oy = -220;
+        oz = (u3 - 0.5) * 260;
+        vx = 0;
+        vy = 260 + u2 * 180;
+        vz = 0;
+        size = 5 + u4 * 4;
+        break;
+      case 'rain':
+        ox = (u1 - 0.5) * 900;
+        oy = 420;
+        oz = (u3 - 0.5) * 600;
+        vx = wind[0] * 0.4;
+        vy = -540 - u2 * 240;
+        vz = wind[2] * 0.4;
+        size = 4 + u4 * 3;
+        break;
+    }
+
+    const px = emitterWorldPos[0] + ox + vx * age + 0.5 * wind[0] * age * age;
+    const py = emitterWorldPos[1] + oy + vy * age + 0.5 * (baseGravity + wind[1]) * age * age;
+    const pz = emitterWorldPos[2] + oz + vz * age + 0.5 * wind[2] * age * age;
+
+    const fadeIn = Math.min(1, ageNorm / 0.12);
+    const fadeOut = Math.max(0, 1 - Math.max(0, (ageNorm - 0.45) / 0.55));
+    const opacity = clamp01(fadeIn * fadeOut);
+
+    out.push({
+      id: i,
+      position: [px, py, pz],
+      velocity: [vx + wind[0] * age, vy + (baseGravity + wind[1]) * age, vz + wind[2] * age],
+      ageNorm,
+      size: Math.max(1.5, size),
+      opacity,
+      colorHex: lerpHexColor(layer.colorStart, layer.colorEnd, ageNorm),
+      rotationDeg: ((u1 * 360 + age * (layer.preset === 'confetti' ? 280 : 60)) % 360),
+    });
+  }
+
+  return out;
+}
+
+function evaluateActiveCaption(
+  project: KinetaProject,
+  timeSec: number
+): EvaluatedCaptionState | undefined {
+  const timeline = project.captions?.wordTimeline ?? project.wordTimeline;
+  if (!timeline || timeline.length === 0) return undefined;
+  if (project.captions?.enabled === false) return undefined;
+
+  const style = project.captions?.style ?? 'word-pop-stroke';
+  const activeIdx = timeline.findIndex((w) => timeSec >= w.startSec && timeSec <= w.endSec);
+  if (activeIdx < 0) return undefined;
+
+  // Phrase chunk of up to 2 words around the active word for punchy kinetic readability
+  const chunkStart = style === 'word-pop-stroke' ? Math.floor(activeIdx / 2) * 2 : Math.max(0, activeIdx - 2);
+  const chunkEnd = style === 'word-pop-stroke' ? Math.min(timeline.length, chunkStart + 2) : Math.min(timeline.length, chunkStart + 5);
+  const slice = timeline.slice(chunkStart, chunkEnd);
+
+  return {
+    style,
+    positionY: project.captions?.positionY ?? 0.84,
+    fontSize: project.captions?.fontSize ?? 46,
+    highlightColor: project.captions?.highlightColor ?? '#E2E4E9',
+    alertColor: project.captions?.alertColor ?? '#F59E0B',
+    words: slice.map((w) => {
+      const isActive = timeSec >= w.startSec && timeSec <= w.endSec;
+      let popScale = 1;
+      if (isActive) {
+        const progress = clamp01((timeSec - w.startSec) / 0.16);
+        const eased = evaluateEasing(progress, 'back.out', 0.16);
+        popScale = 0.88 + 0.28 * eased;
+      }
+      return {
+        word: w.word,
+        active: isActive,
+        popScale,
+        emphasis: w.emphasis ?? 'normal',
+      };
+    }),
+  };
+}
+
 /**
  * Pure deterministic frame evaluation function:
  * evaluateSceneFrame(project, frameIndex) -> exact EvaluatedFrame + contentHash
@@ -229,17 +492,50 @@ export function evaluateSceneFrame(
   const clampedFrame = Math.min(totalFrames - 1, Math.max(0, frameIndex));
   const timeSec = (clampedFrame + subframeOffset) / fps;
 
-  // Find active scene for current timeSec (fallback to first scene)
   const activeScene =
     project.scenes.find((s) => timeSec >= s.startSec && timeSec <= s.endSec) ??
     project.scenes[0];
 
-  const cameraRig = activeScene?.camera ?? project.camera;
-  const camera = evaluateCameraRig(cameraRig, timeSec);
   const lights = activeScene?.lights ?? project.lights;
   const backgroundColor = activeScene?.backgroundColor ?? project.canvas.backgroundColor;
 
-  const activeLayers: EvaluatedLayer[] = [];
+  // Deterministic fixed-timestep physics snapshot
+  const physicsSnapshot = project.physics?.enabled
+    ? simulatePhysicsUpToFrame(project, clampedFrame)
+    : undefined;
+
+  const words = project.captions?.wordTimeline ?? project.wordTimeline ?? [];
+  const bindings = project.reactiveBindings ?? [];
+
+  // First pass: evaluate raw + physics + reactive layer transforms
+  const preLayers: Array<{
+    layer: KinetaLayer;
+    localTimeSec: number;
+    normalizedTime: number;
+    position: Vec3;
+    rotation: Vec3;
+    scale: Vec3;
+    opacity: number;
+    blur: number;
+    emissiveIntensityOverride?: number;
+    textRevealOverride?: number;
+    particles?: EvaluatedParticle[];
+    chartProgress?: number;
+    codeRevealProgress?: number;
+  }> = [];
+
+  const layerPositions = new Map<string, Vec3>();
+  let reactiveShakeBoost = 0;
+
+  for (const b of bindings) {
+    if (b.property !== 'cameraShake') continue;
+    const decay = b.decaySec ?? 0.22;
+    const pulse =
+      b.source === 'beat'
+        ? evaluateBeatPulse(project, timeSec, decay)
+        : evaluateWordPopPulse(words, timeSec, decay);
+    reactiveShakeBoost += pulse * b.strength;
+  }
 
   for (const layer of activeScene?.layers ?? []) {
     if (layer.visible === false) continue;
@@ -249,12 +545,11 @@ export function evaluateSceneFrame(
     const layerSpan = Math.max(1e-6, layer.endSec - layer.startSec);
     const normalizedTime = localTimeSec / layerSpan;
 
-    // Keyframes use project-absolute timeSec
     const kfs = layer.keyframes;
-    const position = interpolateProperty(kfs, timeSec, 'position', layer.transform.position, lerpVec3);
-    const rotation = interpolateProperty(kfs, timeSec, 'rotation', layer.transform.rotation, lerpVec3);
-    const scale = interpolateProperty(kfs, timeSec, 'scale', layer.transform.scale, lerpVec3);
-    const opacity = interpolateProperty(
+    let position = interpolateProperty(kfs, timeSec, 'position', layer.transform.position, lerpVec3);
+    let rotation = interpolateProperty(kfs, timeSec, 'rotation', layer.transform.rotation, lerpVec3);
+    let scale = interpolateProperty(kfs, timeSec, 'scale', layer.transform.scale, lerpVec3);
+    let opacity = interpolateProperty(
       kfs,
       timeSec,
       'opacity',
@@ -266,7 +561,7 @@ export function evaluateSceneFrame(
     const textRevealOverride = hasTextRevealKf
       ? interpolateProperty(kfs, timeSec, 'textReveal', 1, lerp)
       : undefined;
-    const emissiveIntensityOverride = kfs?.some((k) => k.properties.emissiveIntensity !== undefined)
+    let emissiveIntensityOverride = kfs?.some((k) => k.properties.emissiveIntensity !== undefined)
       ? interpolateProperty(
           kfs,
           timeSec,
@@ -276,37 +571,116 @@ export function evaluateSceneFrame(
         )
       : undefined;
 
-    const { reveal, glyphs } = evaluateStaggeredText(layer, localTimeSec, textRevealOverride);
+    // Apply physics rigid-body simulation transforms if enabled
+    const physBody = physicsSnapshot?.bodies[layer.id];
+    if (physBody && (physBody.bodyType === 'dynamic' || physBody.bodyType === 'kinematic')) {
+      position = [physBody.position[0], physBody.position[1], physBody.position[2]];
+      rotation = [physBody.rotation[0], physBody.rotation[1], physBody.rotation[2]];
+    }
 
-    const dx = position[0] - camera.position[0];
-    const dy = position[1] - camera.position[1];
-    const dz = position[2] - camera.position[2];
-    const cameraDistance = Math.sqrt(dx * dx + dy * dy + dz * dz);
+    // Apply audio / wordPop reactive bindings targeting this layer
+    for (const binding of bindings) {
+      if (binding.targetLayerId !== layer.id || binding.property === 'cameraShake') continue;
+      const decay = binding.decaySec ?? 0.24;
+      const pulse =
+        binding.source === 'beat'
+          ? evaluateBeatPulse(project, timeSec, decay)
+          : evaluateWordPopPulse(words, timeSec, decay);
+      const boost = pulse * binding.strength;
+      if (binding.property === 'scale') {
+        scale = [scale[0] + boost, scale[1] + boost, scale[2] + boost];
+      } else if (binding.property === 'opacity') {
+        opacity = clamp01(opacity + boost);
+      } else if (binding.property === 'emissiveIntensity') {
+        const baseEm =
+          emissiveIntensityOverride ??
+          (layer.kind === '3d' ? layer.material.emissiveIntensity ?? 0 : 0);
+        emissiveIntensityOverride = Math.max(0, baseEm + boost);
+      }
+    }
 
-    activeLayers.push({
-      id: layer.id,
-      name: layer.name,
-      kind: layer.kind,
+    layerPositions.set(layer.id, position);
+
+    let particles: EvaluatedParticle[] | undefined;
+    if (layer.kind === 'particles') {
+      const emitterOrigin: Vec3 = [
+        position[0] + layer.emitterPosition[0],
+        position[1] + layer.emitterPosition[1],
+        position[2] + layer.emitterPosition[2],
+      ];
+      particles = evaluateParticles(layer, emitterOrigin, localTimeSec);
+    }
+
+    const chartProgress =
+      layer.kind === '2d' && layer.chart
+        ? layer.chart.animateProgress ??
+          evaluateEasing(clamp01(localTimeSec / 1.15), 'power4.out', 1.15)
+        : undefined;
+
+    const codeRevealProgress =
+      layer.kind === '2d' && layer.codeBlock
+        ? layer.codeBlock.revealProgress ?? clamp01(localTimeSec / 1.4)
+        : undefined;
+
+    preLayers.push({
       layer,
       localTimeSec,
       normalizedTime,
       position,
       rotation,
       scale,
-      opacity: Math.min(1, Math.max(0, opacity)),
+      opacity: clamp01(opacity),
       blur: Math.max(0, blur),
       emissiveIntensityOverride,
-      textReveal: reveal,
-      glyphs,
-      cameraDistance,
+      textRevealOverride,
+      particles,
+      chartProgress,
+      codeRevealProgress,
     });
   }
 
-  // Depth sort back-to-front (largest cameraDistance first) for deterministic painter/translucent layering
+  const cameraRig = activeScene?.camera ?? project.camera;
+  const camera = evaluateCameraRig(cameraRig, timeSec, layerPositions, reactiveShakeBoost);
+
+  const activeLayers: EvaluatedLayer[] = preLayers.map((item) => {
+    const { reveal, glyphs } = evaluateStaggeredText(
+      item.layer,
+      item.localTimeSec,
+      item.textRevealOverride
+    );
+
+    const dx = item.position[0] - camera.position[0];
+    const dy = item.position[1] - camera.position[1];
+    const dz = item.position[2] - camera.position[2];
+    const cameraDistance = Math.sqrt(dx * dx + dy * dy + dz * dz);
+
+    return {
+      id: item.layer.id,
+      name: item.layer.name,
+      kind: item.layer.kind,
+      layer: item.layer,
+      localTimeSec: item.localTimeSec,
+      normalizedTime: item.normalizedTime,
+      position: item.position,
+      rotation: item.rotation,
+      scale: item.scale,
+      opacity: item.opacity,
+      blur: item.blur,
+      emissiveIntensityOverride: item.emissiveIntensityOverride,
+      textReveal: reveal,
+      glyphs,
+      particles: item.particles,
+      chartProgress: item.chartProgress,
+      codeRevealProgress: item.codeRevealProgress,
+      cameraDistance,
+    };
+  });
+
+  // Depth sort back-to-front (largest cameraDistance first) across 2D, 2.5D, 2.7D, 3D, and particles
   activeLayers.sort((a, b) => b.cameraDistance - a.cameraDistance);
 
   const activeMarkers: EvaluatedFrame['activeMarkers'] = [];
-  for (const track of project.audio ?? []) {
+  for (const track of [...(project.audioTracks ?? []), ...(project.audio ?? [])]) {
     for (const marker of track.markers ?? []) {
       const absMarkerTime = track.startSec + marker.timeSec;
       const dist = Math.abs(timeSec - absMarkerTime);
@@ -321,12 +695,16 @@ export function evaluateSceneFrame(
     }
   }
 
+  const activeCaption = evaluateActiveCaption(project, timeSec);
+
   const hashPayload = JSON.stringify({
     w: project.canvas.width,
     h: project.canvas.height,
     bg: backgroundColor,
     cam: camera,
     lights,
+    phys: physicsSnapshot?.stateHash,
+    cap: activeCaption,
     layers: activeLayers.map((l) => ({
       id: l.id,
       pos: l.position.map((v) => Math.round(v * 1000)),
@@ -336,6 +714,9 @@ export function evaluateSceneFrame(
       bl: Math.round(l.blur * 100),
       tr: Math.round(l.textReveal * 1000),
       em: l.emissiveIntensityOverride,
+      pc: l.particles?.length ?? 0,
+      cp: l.chartProgress !== undefined ? Math.round(l.chartProgress * 1000) : undefined,
+      cr: l.codeRevealProgress !== undefined ? Math.round(l.codeRevealProgress * 1000) : undefined,
     })),
   });
 
@@ -352,6 +733,8 @@ export function evaluateSceneFrame(
     lights,
     layers: activeLayers,
     activeMarkers,
+    activeCaption,
+    physicsHash: physicsSnapshot?.stateHash,
     contentHash: fnv1aHash64Hex(hashPayload),
   };
 }

@@ -20,6 +20,9 @@
       "@/*": [
         "./*"
       ],
+      "@kineta/physics": [
+        "./packages/kineta-physics/src/index.ts"
+      ],
       "@kineta/schema": [
         "./packages/kineta-schema/src/index.ts"
       ],

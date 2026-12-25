@@ -45,6 +45,7 @@ jobs:
       - run: cargo run --manifest-path crates/kineta-core/Cargo.toml -- validate examples/showcase.kineta.json --json
       - run: cargo run --manifest-path crates/kineta-core/Cargo.toml -- validate examples/vertical-short.kineta.json --json
       - run: cargo run --manifest-path crates/kineta-core/Cargo.toml -- validate examples/tech-explainer.kineta.json --json
+      - run: cargo run --manifest-path crates/kineta-core/Cargo.toml -- validate examples/physics-27d-showcase.kineta.json --json
 
   python-bridge:
     name: Python Bridge Smoke Test

@@ -45,6 +45,13 @@ interface GpuCanvasContext {
   getCurrentTexture(): { createView(): unknown };
 }
 
+interface CachedGpuMeshBuffers {
+  posBuf: GpuLikeBuffer;
+  normBuf: GpuLikeBuffer;
+  idxBuf: GpuLikeBuffer;
+  indexCount: number;
+}
+
 const GPU_BUFFER_USAGE = {
   VERTEX: 0x0020,
   INDEX: 0x0010,
@@ -57,7 +64,8 @@ const GPU_TEXTURE_USAGE = {
 
 /**
  * Tier-1 WebGPU + WGSL 3D mesh pipeline.
- * Lazily acquires GPUAdapter/GPUDevice via navigator.gpu and falls back cleanly if unavailable.
+ * Lazily acquires GPUAdapter/GPUDevice via navigator.gpu, caches static geometry buffers,
+ * and falls back cleanly to WebGL2 / CPU if unavailable.
  */
 export class WebGPUMeshPipeline {
   private canvas: HTMLCanvasElement;
@@ -67,6 +75,7 @@ export class WebGPUMeshPipeline {
   private uniformBuffer: GpuLikeBuffer | null = null;
   private depthTexture: GpuLikeTexture | null = null;
   private depthSize: [number, number] = [0, 0];
+  private meshBufferCache = new Map<string, CachedGpuMeshBuffers>();
   private format = 'bgra8unorm';
   private initStarted = false;
   private ready = false;
@@ -162,6 +171,47 @@ export class WebGPUMeshPipeline {
     }
   }
 
+  private getOrCreateMeshBuffers(
+    device: GpuLikeDevice,
+    meshType: Parameters<typeof getProceduralMesh>[0],
+    radius: number,
+    segments: number
+  ): CachedGpuMeshBuffers {
+    const key = `${meshType}:${Math.round(radius)}:${segments}`;
+    const existing = this.meshBufferCache.get(key);
+    if (existing) return existing;
+
+    const mesh = getProceduralMesh(meshType, radius, segments);
+
+    const posBuf = device.createBuffer({
+      size: Math.max(16, Math.ceil(mesh.positions.byteLength / 4) * 4),
+      usage: GPU_BUFFER_USAGE.VERTEX | GPU_BUFFER_USAGE.COPY_DST,
+    });
+    device.queue.writeBuffer(posBuf, 0, mesh.positions);
+
+    const normBuf = device.createBuffer({
+      size: Math.max(16, Math.ceil(mesh.normals.byteLength / 4) * 4),
+      usage: GPU_BUFFER_USAGE.VERTEX | GPU_BUFFER_USAGE.COPY_DST,
+    });
+    device.queue.writeBuffer(normBuf, 0, mesh.normals);
+
+    const idxBytes = Math.max(16, Math.ceil(mesh.indices.byteLength / 4) * 4);
+    const idxBuf = device.createBuffer({
+      size: idxBytes,
+      usage: GPU_BUFFER_USAGE.INDEX | GPU_BUFFER_USAGE.COPY_DST,
+    });
+    device.queue.writeBuffer(idxBuf, 0, mesh.indices);
+
+    const cached: CachedGpuMeshBuffers = {
+      posBuf,
+      normBuf,
+      idxBuf,
+      indexCount: mesh.indices.length,
+    };
+    this.meshBufferCache.set(key, cached);
+    return cached;
+  }
+
   public renderSingleMesh(
     width: number,
     height: number,
@@ -210,7 +260,6 @@ export class WebGPUMeshPipeline {
     const mat = evLayer.layer.material;
     const baseRgb = parseHexColorRgb(mat.color);
 
-    // Pack FrameUniforms (56 floats = 224 bytes, padded to 256)
     const uniforms = new Float32Array(64);
     uniforms.set(viewProj, 0);
     uniforms.set(model, 16);
@@ -231,30 +280,12 @@ export class WebGPUMeshPipeline {
     );
     device.queue.writeBuffer(this.uniformBuffer, 0, uniforms);
 
-    const mesh = getProceduralMesh(
+    const meshBuffers = this.getOrCreateMeshBuffers(
+      device,
       evLayer.layer.meshType,
       evLayer.layer.radius ?? 120,
       evLayer.layer.segments ?? 24
     );
-
-    const posBuf = device.createBuffer({
-      size: Math.max(16, Math.ceil(mesh.positions.byteLength / 4) * 4),
-      usage: GPU_BUFFER_USAGE.VERTEX | GPU_BUFFER_USAGE.COPY_DST,
-    });
-    device.queue.writeBuffer(posBuf, 0, mesh.positions);
-
-    const normBuf = device.createBuffer({
-      size: Math.max(16, Math.ceil(mesh.normals.byteLength / 4) * 4),
-      usage: GPU_BUFFER_USAGE.VERTEX | GPU_BUFFER_USAGE.COPY_DST,
-    });
-    device.queue.writeBuffer(normBuf, 0, mesh.normals);
-
-    const idxBytes = Math.max(16, Math.ceil(mesh.indices.byteLength / 4) * 4);
-    const idxBuf = device.createBuffer({
-      size: idxBytes,
-      usage: GPU_BUFFER_USAGE.INDEX | GPU_BUFFER_USAGE.COPY_DST,
-    });
-    device.queue.writeBuffer(idxBuf, 0, mesh.indices);
 
     const layout = (this.pipeline as { getBindGroupLayout(i: number): unknown }).getBindGroupLayout(0);
     const bindGroup = device.createBindGroup({
@@ -282,22 +313,24 @@ export class WebGPUMeshPipeline {
 
     pass.setPipeline(this.pipeline);
     pass.setBindGroup(0, bindGroup);
-    pass.setVertexBuffer(0, posBuf);
-    pass.setVertexBuffer(1, normBuf);
-    pass.setIndexBuffer(idxBuf, 'uint16');
-    pass.drawIndexed(mesh.indices.length);
+    pass.setVertexBuffer(0, meshBuffers.posBuf);
+    pass.setVertexBuffer(1, meshBuffers.normBuf);
+    pass.setIndexBuffer(meshBuffers.idxBuf, 'uint16');
+    pass.drawIndexed(meshBuffers.indexCount);
     pass.end();
 
     device.queue.submit([encoder.finish()]);
-
-    posBuf.destroy();
-    normBuf.destroy();
-    idxBuf.destroy();
 
     return this.canvas;
   }
 
   public dispose(): void {
+    for (const cached of this.meshBufferCache.values()) {
+      cached.posBuf.destroy();
+      cached.normBuf.destroy();
+      cached.idxBuf.destroy();
+    }
+    this.meshBufferCache.clear();
     this.depthTexture?.destroy();
     this.uniformBuffer?.destroy();
     this.device?.destroy();

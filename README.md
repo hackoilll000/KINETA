@@ -10,7 +10,7 @@
   <img src="https://img.shields.io/badge/Platforms-Win%20%7C%20macOS%20%7C%20Linux%20%7C%20Termux-E2E4E9?style=flat-square&labelColor=181B20" alt="Cross-Platform">
 </p>
 
-**KINETA** (`kineta`) is a 100% free, open-source (`Apache-2.0`), offline-first, deterministic **2D / 2.5D / 2.7D / 3D** motion graphics and video engine built for AI agents and creators. Author cinema-grade motion in a strongly-typed **`*.kineta.json` Scene Graph DSL** with a built-in **MCP Server**, machine-readable `--json` CLI, and interactive dark-mode Studio.
+**KINETA** (`kineta`) is a 100% free, open-source (`Apache-2.0`), offline-first, deterministic **2D / 2.5D / 2.7D / 3D / Particles** motion graphics and video engine built for AI agents and creators. Author cinema-grade motion in a strongly-typed **`*.kineta.json` Scene Graph DSL** with a built-in **MCP Server**, machine-readable `--json` CLI, deterministic physics solver, and interactive dark-mode Studio.
 
 ---
 
@@ -18,11 +18,13 @@
 
 | Capability | Specification |
 | --- | --- |
-| **Unified 3D Coordinate Space** | 2D vector graphics & staggered typography, 2.5D/2.7D frosted-glass parallax cards, and 3D meshes share one virtual camera & lighting rig |
+| **Unified 3D Coordinate Space** | 2D vector charts, code blocks & staggered typography, 2.5D frosted-glass parallax cards, 2.7D billboard stickman rigs with ground shadows, 3D meshes, and seeded particles share one virtual camera & lighting rig |
+| **Deterministic Physics (`@kineta/physics`)** | Fixed-timestep (`dt = 1/fps`) seeded rigid-body & mechanism solver (`spring`, `hinge`, `pendulum`, `gear`, `piston`) with 30-frame snapshot memoization for bit-identical scrubbing |
 | **Pure Deterministic Evaluation** | `evaluate(sceneGraph, frameIndex) -> exact RGBA buffer` with zero `Date.now()` or `requestAnimationFrame` drift |
-| **Native MCP Server (`kineta-mcp`)** | Exposes schema, path-aware validator, `kineta_render_frame` (returns base64 PNGs for visual inspection), and video rendering |
-| **3-Tier Adaptive Rendering** | Tier 1: WebGPU/WGSL · Tier 2: WebGL2 GLSL ES 3.00 · Tier 3: Bounded-memory CPU software rasterizer |
-| **Blake3 Delta Render Cache** | Content-hashes active layers, camera rig, and uniforms in `.kineta-cache/` to skip unchanged frames |
+| **Audio-Reactive & Kinetic Captions** | BPM beat clocks, `wordTimeline` word-pop captions (`word-pop-stroke`, `subtitle-rail`, `editorial-box`), and `reactiveBindings` targeting scale, opacity, emissive glow, and camera shake |
+| **Native MCP Server (`kineta-mcp`)** | Exposes schema, path-aware validator, Z-buffered + 5x7 bitmap-text `kineta_render_frame` (base64 PNGs for visual inspection), and video rendering |
+| **3-Tier Adaptive Rendering** | Tier 1: WebGPU/WGSL PBR (`navigator.gpu` + cached `GPUBuffer` meshes) · Tier 2: WebGL2 GLSL ES 3.00 · Tier 3: Z-buffered CPU software rasterizer |
+| **Blake3 / FNV-1a Delta Cache** | Content-hashes active layers, camera rig, physics transforms, and uniforms in `.kineta-cache/` to skip unchanged frames |
 
 ---
 

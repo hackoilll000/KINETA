@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import physics27dJson from '@/examples/physics-27d-showcase.kineta.json';
 import showcaseJson from '@/examples/showcase.kineta.json';
 import techExplainerJson from '@/examples/tech-explainer.kineta.json';
 import verticalJson from '@/examples/vertical-short.kineta.json';
@@ -17,6 +18,9 @@ import { ViewportPane } from './components/ViewportPane';
 type MobileTab = 'timeline' | 'json' | 'inspector';
 
 function buildPreset(key: PresetKey): KinetaProject {
+  if (key === 'physics27d') {
+    return structuredClone(physics27dJson) as unknown as KinetaProject;
+  }
   if (key === 'vertical') {
     return structuredClone(verticalJson) as unknown as KinetaProject;
   }

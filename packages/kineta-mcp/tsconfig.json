@@ -6,10 +6,12 @@
     "rootDir": "./src",
     "types": ["node"],
     "paths": {
+      "@kineta/render": ["../kineta-render/src/index.ts"],
       "@kineta/schema": ["../kineta-schema/src/index.ts"]
     }
   },
   "references": [
+    { "path": "../kineta-render" },
     { "path": "../kineta-schema" }
   ],
   "include": ["src/**/*.ts"]

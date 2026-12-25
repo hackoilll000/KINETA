@@ -13,6 +13,21 @@ const VALID_EASINGS = new Set([
   'back.out',
 ]);
 
+const VALID_POSES = new Set(['stand', 'walk', 'point', 'wave', 'shock', 'celebrate', 'drill']);
+const VALID_EXPRESSIONS = new Set(['neutral', 'happy', 'serious', 'worried', 'shock']);
+const VALID_PARTICLE_PRESETS = new Set([
+  'sparks',
+  'smoke',
+  'gas-plume',
+  'confetti',
+  'shockwave',
+  'data-stream',
+  'rain',
+]);
+const VALID_RIG_MODES = new Set(['free', 'orbit', 'followLayer', 'dollyZoom']);
+const VALID_JOINT_TYPES = new Set(['spring', 'hinge', 'pendulum', 'gear', 'piston']);
+const VALID_CAPTION_STYLES = new Set(['word-pop-stroke', 'subtitle-rail', 'editorial-box']);
+
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
@@ -253,6 +268,22 @@ function validateCamera(
       suggestion: 'Set "fov": 45 for natural cinema framing.',
     });
   }
+  if (cam.rigMode !== undefined && !VALID_RIG_MODES.has(String(cam.rigMode))) {
+    issues.push({
+      path: `${path}.rigMode`,
+      severity: 'error',
+      message: `Unsupported camera.rigMode "${String(cam.rigMode)}".`,
+      suggestion: 'Set rigMode to "free", "orbit", "followLayer", or "dollyZoom".',
+    });
+  }
+  if (cam.rigMode === 'followLayer' && (typeof cam.followLayerId !== 'string' || !cam.followLayerId.trim())) {
+    issues.push({
+      path: `${path}.followLayerId`,
+      severity: 'error',
+      message: 'camera.followLayerId is required when rigMode is "followLayer".',
+      suggestion: 'Specify the target layer id, e.g. "followLayerId": "hero-cube".',
+    });
+  }
   validateKeyframes(cam.keyframes, `${path}.keyframes`, issues);
 }
 
@@ -343,6 +374,65 @@ export function validateKinetaProject(input: unknown): ValidationResult {
   }
 
   validateCamera(input.camera, 'camera', issues);
+
+  if (input.physics !== undefined) {
+    if (!isRecord(input.physics)) {
+      issues.push({
+        path: 'physics',
+        severity: 'error',
+        message: 'Project physics configuration must be an object.',
+        suggestion: 'Set "physics": { "enabled": true, "gravity": [0, -980, 0] }.',
+      });
+    } else {
+      if (typeof input.physics.enabled !== 'boolean') {
+        issues.push({
+          path: 'physics.enabled',
+          severity: 'error',
+          message: 'physics.enabled must be a boolean.',
+          suggestion: 'Set "enabled": true.',
+        });
+      }
+      if (!isVec3(input.physics.gravity)) {
+        issues.push({
+          path: 'physics.gravity',
+          severity: 'error',
+          message: 'physics.gravity must be a [gx, gy, gz] 3-number tuple.',
+          suggestion: 'Set "gravity": [0, -980, 0].',
+        });
+      }
+      if (Array.isArray(input.physics.joints)) {
+        input.physics.joints.forEach((joint, jIdx) => {
+          const jPath = `physics.joints[${jIdx}]`;
+          if (!isRecord(joint) || !VALID_JOINT_TYPES.has(String(joint.type))) {
+            issues.push({
+              path: `${jPath}.type`,
+              severity: 'error',
+              message: `Unsupported physics joint type "${isRecord(joint) ? String(joint.type) : String(joint)}".`,
+              suggestion: 'Use "spring", "hinge", "pendulum", "gear", or "piston".',
+            });
+          } else if (typeof joint.bodyA !== 'string' || !joint.bodyA.trim()) {
+            issues.push({
+              path: `${jPath}.bodyA`,
+              severity: 'error',
+              message: 'Physics joint requires a valid bodyA layer id.',
+              suggestion: 'Set "bodyA" to an existing layer id with a physics rigid body.',
+            });
+          }
+        });
+      }
+    }
+  }
+
+  if (input.captions !== undefined) {
+    if (!isRecord(input.captions) || !VALID_CAPTION_STYLES.has(String(input.captions.style))) {
+      issues.push({
+        path: 'captions.style',
+        severity: 'error',
+        message: 'captions.style must be "word-pop-stroke", "subtitle-rail", or "editorial-box".',
+        suggestion: 'Set "captions": { "style": "word-pop-stroke" }.',
+      });
+    }
+  }
 
   if (!Array.isArray(input.lights) || input.lights.length === 0) {
     issues.push({
@@ -461,12 +551,12 @@ export function validateKinetaProject(input: unknown): ValidationResult {
           seenIds.add(layer.id);
         }
 
-        if (!['2d', '2.5d', '3d'].includes(String(layer.kind))) {
+        if (!['2d', '2.5d', '2.7d', '3d', 'particles'].includes(String(layer.kind))) {
           issues.push({
             path: `${lPath}.kind`,
             severity: 'error',
             message: `Invalid layer kind "${String(layer.kind)}".`,
-            suggestion: 'Set kind to "2d", "2.5d", or "3d".',
+            suggestion: 'Set kind to "2d", "2.5d", "2.7d", "3d", or "particles".',
           });
         }
 
@@ -488,12 +578,36 @@ export function validateKinetaProject(input: unknown): ValidationResult {
           });
         }
 
-        if (layer.kind === '2d' && !isRecord(layer.text) && !isRecord(layer.vector)) {
+        if (layer.physics !== undefined) {
+          if (!isRecord(layer.physics) || !['dynamic', 'static', 'kinematic'].includes(String(layer.physics.bodyType))) {
+            issues.push({
+              path: `${lPath}.physics.bodyType`,
+              severity: 'error',
+              message: 'Layer physics.bodyType must be "dynamic", "static", or "kinematic".',
+              suggestion: 'Set "physics": { "bodyType": "dynamic", "mass": 1 }.',
+            });
+          } else if (!isFiniteNum(layer.physics.mass) || layer.physics.mass <= 0) {
+            issues.push({
+              path: `${lPath}.physics.mass`,
+              severity: 'error',
+              message: 'Layer physics.mass must be a positive number.',
+              suggestion: 'Set "mass": 1.0.',
+            });
+          }
+        }
+
+        if (
+          layer.kind === '2d' &&
+          !isRecord(layer.text) &&
+          !isRecord(layer.vector) &&
+          !isRecord(layer.chart) &&
+          !isRecord(layer.codeBlock)
+        ) {
           issues.push({
             path: lPath,
             severity: 'error',
-            message: '2D layer must define either a "text" or "vector" configuration.',
-            suggestion: 'Add "text": { "content": "Hello", "fontSize": 64, "color": "#F5F5F0" } or "vector": { ... }.',
+            message: '2D layer must define "text", "vector", "chart", or "codeBlock".',
+            suggestion: 'Add "text": { "content": "Hello", "fontSize": 64, "color": "#F5F5F0" } or a chart/codeBlock.',
           });
         }
 
@@ -504,6 +618,50 @@ export function validateKinetaProject(input: unknown): ValidationResult {
               severity: 'error',
               message: '2.5D plane layer requires numeric width and height.',
               suggestion: 'Add "width": 440, "height": 260.',
+            });
+          }
+        }
+
+        if (layer.kind === '2.7d') {
+          if (!['full', 'cylindrical-y', 'none'].includes(String(layer.billboard))) {
+            issues.push({
+              path: `${lPath}.billboard`,
+              severity: 'error',
+              message: `2.7D layer requires billboard set to "full", "cylindrical-y", or "none".`,
+              suggestion: 'Set "billboard": "cylindrical-y".',
+            });
+          }
+          if (isRecord(layer.rig)) {
+            if (layer.rig.type !== 'stickman') {
+              issues.push({
+                path: `${lPath}.rig.type`,
+                severity: 'error',
+                message: `Unsupported 2.7D rig type "${String(layer.rig.type)}".`,
+                suggestion: 'Set "rig": { "type": "stickman", "pose": "wave", "expression": "happy" }.',
+              });
+            }
+            if (!VALID_POSES.has(String(layer.rig.pose))) {
+              issues.push({
+                path: `${lPath}.rig.pose`,
+                severity: 'error',
+                message: `Invalid stickman pose "${String(layer.rig.pose)}".`,
+                suggestion: `Use one of: ${Array.from(VALID_POSES).join(', ')}.`,
+              });
+            }
+            if (!VALID_EXPRESSIONS.has(String(layer.rig.expression))) {
+              issues.push({
+                path: `${lPath}.rig.expression`,
+                severity: 'error',
+                message: `Invalid stickman expression "${String(layer.rig.expression)}".`,
+                suggestion: `Use one of: ${Array.from(VALID_EXPRESSIONS).join(', ')}.`,
+              });
+            }
+          } else if (!isRecord(layer.sprite)) {
+            issues.push({
+              path: lPath,
+              severity: 'error',
+              message: '2.7D layer must define either a "rig" or a "sprite" configuration.',
+              suggestion: 'Add "rig": { "type": "stickman", "pose": "wave", "expression": "happy" }.',
             });
           }
         }
@@ -523,6 +681,49 @@ export function validateKinetaProject(input: unknown): ValidationResult {
               severity: 'error',
               message: '3D layer requires a material definition.',
               suggestion: 'Add "material": { "color": "#E2E4E9", "metalness": 0.85, "roughness": 0.2 }.',
+            });
+          }
+        }
+
+        if (layer.kind === 'particles') {
+          if (!VALID_PARTICLE_PRESETS.has(String(layer.preset))) {
+            issues.push({
+              path: `${lPath}.preset`,
+              severity: 'error',
+              message: `Unsupported particle preset "${String(layer.preset)}".`,
+              suggestion: `Use one of: ${Array.from(VALID_PARTICLE_PRESETS).join(', ')}.`,
+            });
+          }
+          if (!isVec3(layer.emitterPosition)) {
+            issues.push({
+              path: `${lPath}.emitterPosition`,
+              severity: 'error',
+              message: 'Particle layer requires emitterPosition [x, y, z].',
+              suggestion: 'Set "emitterPosition": [0, -80, 0].',
+            });
+          }
+          if (!isFiniteNum(layer.emitRate) || layer.emitRate <= 0) {
+            issues.push({
+              path: `${lPath}.emitRate`,
+              severity: 'error',
+              message: 'Particle emitRate must be > 0.',
+              suggestion: 'Set "emitRate": 45.',
+            });
+          }
+          if (!isFiniteNum(layer.maxParticles) || layer.maxParticles < 1) {
+            issues.push({
+              path: `${lPath}.maxParticles`,
+              severity: 'error',
+              message: 'Particle maxParticles must be >= 1.',
+              suggestion: 'Set "maxParticles": 160.',
+            });
+          }
+          if (!isFiniteNum(layer.lifetimeSec) || layer.lifetimeSec <= 0) {
+            issues.push({
+              path: `${lPath}.lifetimeSec`,
+              severity: 'error',
+              message: 'Particle lifetimeSec must be > 0.',
+              suggestion: 'Set "lifetimeSec": 1.6.',
             });
           }
         }
