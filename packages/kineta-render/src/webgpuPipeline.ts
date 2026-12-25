@@ -445,7 +445,8 @@ export class WebGPUMeshPipeline {
     const baseRgb = parseHexColorRgb(evLayer.colorOverride ?? mat.color);
     const fogRgb = parseHexColorRgb(fog?.color ?? '#121214');
     const sssRgb = parseHexColorRgb(mat.subsurfaceColor ?? mat.color);
-    const proc = mat.proceduralTexture;
+    const rawProc = mat.proceduralTexture;
+    const proc = typeof rawProc === 'string' ? { type: rawProc } : rawProc;
     const procColorA = parseHexColorRgb(proc?.colorA ?? mat.color);
     const procColorB = parseHexColorRgb(proc?.colorB ?? '#FFFFFF');
     const outlineRgb = parseHexColorRgb(mat.outlineColor ?? '#0B0C10');
@@ -491,7 +492,7 @@ export class WebGPUMeshPipeline {
     uniforms.set([procColorA[0], procColorA[1], procColorA[2], procTextureToId(proc?.type)], 76);
     uniforms.set([procColorB[0], procColorB[1], procColorB[2], proc?.scale ?? 0.02], 80);
     uniforms.set(
-      [proc?.seed ?? 1, proc?.bumpStrength ?? 0, proc?.speed ?? 0, mat.outlineWidth ?? 0],
+      [proc?.seed ?? 1, mat.bumpStrength ?? proc?.bumpStrength ?? 0, proc?.speed ?? 0, mat.outlineWidth ?? 0],
       84
     );
     uniforms.set([outlineRgb[0], outlineRgb[1], outlineRgb[2], mat.ior ?? 1.45], 88);

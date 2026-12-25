@@ -355,3 +355,77 @@ export function simulateClothUpToFrame(
 export function clearClothSnapshotCache(): void {
   clothCache.clear();
 }
+
+export interface BakedClothTimeline {
+  fps: number;
+  totalFrames: number;
+  rows: number;
+  cols: number;
+  positionsByFrame: Float32Array;
+  normalsByFrame: Float32Array;
+  uvs: Float32Array;
+  indices: Uint32Array;
+  stateHashes: string[];
+}
+
+export function bakeClothTimeline(
+  cfg: ClothSimulationConfig,
+  totalFrames: number,
+  fps: number
+): BakedClothTimeline {
+  const safeFrames = Math.max(1, Math.floor(totalFrames));
+  const safeFps = Math.max(1, fps);
+  const first = simulateClothUpToFrame(cfg, 0, safeFps);
+  const vertLen = first.positions.length;
+  const positionsByFrame = new Float32Array(safeFrames * vertLen);
+  const normalsByFrame = new Float32Array(safeFrames * vertLen);
+  const stateHashes: string[] = new Array(safeFrames);
+
+  positionsByFrame.set(first.positions, 0);
+  normalsByFrame.set(first.normals, 0);
+  stateHashes[0] = first.stateHash;
+
+  for (let f = 1; f < safeFrames; f++) {
+    const s = simulateClothUpToFrame(cfg, f, safeFps);
+    positionsByFrame.set(s.positions, f * vertLen);
+    normalsByFrame.set(s.normals, f * vertLen);
+    stateHashes[f] = s.stateHash;
+  }
+
+  return {
+    fps: safeFps,
+    totalFrames: safeFrames,
+    rows: first.rows,
+    cols: first.cols,
+    positionsByFrame,
+    normalsByFrame,
+    uvs: first.uvs,
+    indices: first.indices,
+    stateHashes,
+  };
+}
+
+export function lookupBakedClothFrame(
+  baked: BakedClothTimeline,
+  frameIndex: number
+): ClothMeshState {
+  const f = Math.max(0, Math.min(baked.totalFrames - 1, Math.floor(frameIndex)));
+  const vertLen = baked.rows * baked.cols * 3;
+  const start = f * vertLen;
+  const positions = baked.positionsByFrame.subarray(start, start + vertLen);
+  const normals = baked.normalsByFrame.subarray(start, start + vertLen);
+  const prevStart = Math.max(0, f - 1) * vertLen;
+  const prevPositions = baked.positionsByFrame.subarray(prevStart, prevStart + vertLen);
+  return {
+    frameIndex: f,
+    timeSec: f / baked.fps,
+    rows: baked.rows,
+    cols: baked.cols,
+    positions,
+    prevPositions,
+    normals,
+    uvs: baked.uvs,
+    indices: baked.indices,
+    stateHash: baked.stateHashes[f] ?? computeClothHash(f, f / baked.fps, positions),
+  };
+}

@@ -1,6 +1,10 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { evaluateVoronoiFracture, mulberry32 } from '@kineta/physics';
+import {
+  type BakedPhysicsTimeline,
+  evaluateVoronoiFracture,
+  mulberry32,
+} from '@kineta/physics';
 import {
   applyLinearBlendSkinning,
   computeStickmanGeometry,
@@ -27,6 +31,9 @@ import {
   vec3Sub,
 } from '@kineta/render';
 import {
+  type AudioFrameFeatures,
+  type CameraDofConfig,
+  type CharacterRigLayer,
   evaluateSceneFrame,
   type EvaluatedBoneState,
   type EvaluatedCamera,
@@ -37,18 +44,130 @@ import {
   type Layer25D,
   type Layer27D,
   type Layer2D,
+  type Layer3D,
   type ParticleLayer,
   type PostProcessConfig,
   type RenderPassMode,
+  type SsaoConfig,
   type Vec2,
   type Vec3,
+  type VideoLayer,
 } from '@kineta/schema';
 import type { Rgba } from './bitmapFont';
-import { drawTtfText } from './ttfFont';
+import { drawTtfText, measureTtfTextWidth } from './ttfFont';
+import { getVideoClipDecoder, loadImageRgba, sampleBilinearRgba } from './videoDecoder';
 
 const loadedLocalGltfUrls = new Set<string>();
 
-function ensureGltfLoadedForNode(gltfUrl: string | undefined): void {
+interface ShadowMapData {
+  size: number;
+  depth: Float32Array;
+  viewProj: Float32Array;
+  bias: number;
+}
+
+export interface HeadlessRenderContext {
+  width: number;
+  height: number;
+  rgba: Uint8Array;
+  zBuffer: Float32Array;
+  reflBuf: Uint8Array;
+  reflZ: Float32Array;
+  workBuf: Uint8Array;
+  maskBuf: Uint8Array;
+  tempZ1: Float32Array;
+  tempZ2: Float32Array;
+  copyBuf: Uint8Array;
+  transBufA: Uint8Array;
+  transBufB: Uint8Array;
+  motionAccum: Float32Array;
+  quarterW: number;
+  quarterH: number;
+  bloomBright: Float32Array;
+  bloomTmp: Float32Array;
+  godRaysBuf: Float32Array;
+  halfW: number;
+  halfH: number;
+  ssaoRaw: Float32Array;
+  ssaoBlur: Float32Array;
+  dofTmp: Float32Array;
+  shadowDepth: Float32Array;
+  shadowSize: number;
+  shadowCacheKey: string;
+  cachedShadowMap: ShadowMapData | null;
+  acesGammaLut: Uint8Array;
+  vignetteLutKey: string;
+  vignetteLut: Float32Array;
+}
+
+export interface HeadlessRenderOptions {
+  ctx?: HeadlessRenderContext;
+  baseDir?: string;
+  bakedPhysicsTimeline?: BakedPhysicsTimeline;
+  audioFeaturesByTrack?: Record<string, AudioFrameFeatures>;
+  disableMotionBlur?: boolean;
+  sceneIndexOverride?: number;
+}
+
+const LUT_SIZE = 4096;
+const LUT_MAX_LINEAR = 4.0;
+
+function buildAcesGammaLut(): Uint8Array {
+  const lut = new Uint8Array(LUT_SIZE);
+  const a = 2.51, b = 0.03, c = 2.43, d = 0.59, e = 0.14;
+  for (let i = 0; i < LUT_SIZE; i++) {
+    const x = (i / (LUT_SIZE - 1)) * LUT_MAX_LINEAR;
+    const mapped = Math.max(0, Math.min(1, (x * (a * x + b)) / (x * (c * x + d) + e)));
+    lut[i] = Math.max(0, Math.min(255, Math.round(mapped * 255)));
+  }
+  return lut;
+}
+
+export function createRenderContext(width: number, height: number): HeadlessRenderContext {
+  const w = Math.max(64, Math.min(3840, Math.round(width)));
+  const h = Math.max(64, Math.min(3840, Math.round(height)));
+  const pxCount = w * h;
+  const quarterW = Math.max(16, Math.floor(w / 4));
+  const quarterH = Math.max(16, Math.floor(h / 4));
+  const halfW = Math.max(16, Math.floor(w / 2));
+  const halfH = Math.max(16, Math.floor(h / 2));
+
+  return {
+    width: w,
+    height: h,
+    rgba: new Uint8Array(pxCount * 4),
+    zBuffer: new Float32Array(pxCount),
+    reflBuf: new Uint8Array(pxCount * 4),
+    reflZ: new Float32Array(pxCount),
+    workBuf: new Uint8Array(pxCount * 4),
+    maskBuf: new Uint8Array(pxCount * 4),
+    tempZ1: new Float32Array(pxCount),
+    tempZ2: new Float32Array(pxCount),
+    copyBuf: new Uint8Array(pxCount * 4),
+    transBufA: new Uint8Array(pxCount * 4),
+    transBufB: new Uint8Array(pxCount * 4),
+    motionAccum: new Float32Array(pxCount * 3),
+    quarterW,
+    quarterH,
+    bloomBright: new Float32Array(quarterW * quarterH * 3),
+    bloomTmp: new Float32Array(quarterW * quarterH * 3),
+    godRaysBuf: new Float32Array(quarterW * quarterH),
+    halfW,
+    halfH,
+    ssaoRaw: new Float32Array(halfW * halfH),
+    ssaoBlur: new Float32Array(halfW * halfH),
+    dofTmp: new Float32Array(pxCount * 4),
+    shadowSize: 512,
+    shadowDepth: new Float32Array(512 * 512),
+    shadowCacheKey: '',
+    cachedShadowMap: null,
+    acesGammaLut: buildAcesGammaLut(),
+    vignetteLutKey: '',
+    vignetteLut: new Float32Array(pxCount),
+  };
+}
+
+function ensureGltfLoadedForNode(gltfUrl: string | undefined, baseDir?: string): void {
   if (!gltfUrl || gltfUrl.startsWith('data:') || loadedLocalGltfUrls.has(gltfUrl)) return;
   if (resolveCachedOrInlineGltf(gltfUrl)) {
     loadedLocalGltfUrls.add(gltfUrl);
@@ -56,7 +175,9 @@ function ensureGltfLoadedForNode(gltfUrl: string | undefined): void {
   }
   loadedLocalGltfUrls.add(gltfUrl);
   try {
-    const absPath = path.isAbsolute(gltfUrl) ? gltfUrl : path.resolve(process.cwd(), gltfUrl);
+    const absPath = path.isAbsolute(gltfUrl)
+      ? gltfUrl
+      : path.resolve(baseDir ?? process.cwd(), gltfUrl);
     if (!fs.existsSync(absPath)) return;
     const raw = fs.readFileSync(absPath);
     const bytes = new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength);
@@ -98,6 +219,13 @@ function parseHexRgb01(hex: string | undefined): [number, number, number] {
 function blendPx(buf: Uint8Array, w: number, h: number, x: number, y: number, rgba: Rgba): void {
   if (x < 0 || y < 0 || x >= w || y >= h || rgba[3] <= 0) return;
   const idx = (y * w + x) * 4;
+  if (rgba[3] === 255) {
+    buf[idx] = rgba[0];
+    buf[idx + 1] = rgba[1];
+    buf[idx + 2] = rgba[2];
+    buf[idx + 3] = 255;
+    return;
+  }
   const a = rgba[3] / 255;
   const inv = 1 - a;
   buf[idx] = Math.min(255, Math.round(rgba[0] * a + buf[idx] * inv));
@@ -291,23 +419,44 @@ function rasterizeTriangleZ(
   if (Math.abs(area) < 0.01) return;
   const invArea = 1 / area;
 
-  for (let y = minY; y <= maxY; y++) {
-    const py = y + 0.5;
-    for (let x = minX; x <= maxX; x++) {
-      const px = x + 0.5;
-      const w0 = ((v1.x - px) * (v2.y - py) - (v1.y - py) * (v2.x - px)) * invArea;
-      const w1 = ((v2.x - px) * (v0.y - py) - (v2.y - py) * (v0.x - px)) * invArea;
-      const w2 = 1 - w0 - w1;
-      if (w0 < -0.001 || w1 < -0.001 || w2 < -0.001) continue;
+  const e12x = v2.y - v1.y;
+  const e12y = v1.x - v2.x;
+  const e20x = v0.y - v2.y;
+  const e20y = v2.x - v0.x;
 
-      const depth = w0 * v0.depth + w1 * v1.depth + w2 * v2.depth;
-      if (zBuf) {
-        const zIdx = y * w + x;
-        if (depth >= zBuf[zIdx]) continue;
-        zBuf[zIdx] = depth;
+  const sx = minX + 0.5;
+  const sy = minY + 0.5;
+  let w0Row = ((v1.x - sx) * (v2.y - sy) - (v1.y - sy) * (v2.x - sx)) * invArea;
+  let w1Row = ((v2.x - sx) * (v0.y - sy) - (v2.y - sy) * (v0.x - sx)) * invArea;
+
+  const dw0Dx = -e12x * invArea;
+  const dw0Dy = -e12y * invArea;
+  const dw1Dx = -e20x * invArea;
+  const dw1Dy = -e20y * invArea;
+
+  for (let y = minY; y <= maxY; y++) {
+    let w0 = w0Row;
+    let w1 = w1Row;
+    const rowOff = y * w;
+    for (let x = minX; x <= maxX; x++) {
+      const w2 = 1 - w0 - w1;
+      if (w0 >= -0.001 && w1 >= -0.001 && w2 >= -0.001) {
+        const depth = w0 * v0.depth + w1 * v1.depth + w2 * v2.depth;
+        if (zBuf) {
+          const zIdx = rowOff + x;
+          if (depth < zBuf[zIdx]) {
+            zBuf[zIdx] = depth;
+            blendPx(buf, w, h, x, y, color);
+          }
+        } else {
+          blendPx(buf, w, h, x, y, color);
+        }
       }
-      blendPx(buf, w, h, x, y, color);
+      w0 += dw0Dx;
+      w1 += dw1Dx;
     }
+    w0Row += dw0Dy;
+    w1Row += dw1Dy;
   }
 }
 
@@ -342,21 +491,51 @@ function rasterizeDepthTriangle(
   }
 }
 
-interface ShadowMapData {
-  size: number;
-  depth: Float32Array;
-  viewProj: Float32Array;
-  bias: number;
+function isLayerInFrustum(viewProj: Float32Array, pos: Vec3, radius: number): boolean {
+  const r = Math.max(20, radius);
+  const cx = viewProj[0] * pos[0] + viewProj[4] * pos[1] + viewProj[8] * pos[2] + viewProj[12];
+  const cy = viewProj[1] * pos[0] + viewProj[5] * pos[1] + viewProj[9] * pos[2] + viewProj[13];
+  const cw = viewProj[3] * pos[0] + viewProj[7] * pos[1] + viewProj[11] * pos[2] + viewProj[15];
+
+  if (cw + r < 0.01) return false;
+  const margin = Math.max(1.35, 1.35 + (r / Math.max(120, Math.abs(cw))) * 1.4);
+  if (cw > 1) {
+    const ndcX = cx / cw;
+    const ndcY = cy / cw;
+    if (Math.abs(ndcX) > margin || Math.abs(ndcY) > margin) return false;
+  }
+  return true;
 }
 
-function buildHeadlessShadowMap(evalFrame: EvaluatedFrame): ShadowMapData | null {
+function buildHeadlessShadowMap(
+  evalFrame: EvaluatedFrame,
+  ctx?: HeadlessRenderContext,
+  baseDir?: string
+): ShadowMapData | null {
   const shadowLight =
     evalFrame.lights.find((l) => l.castShadow) ??
     evalFrame.lights.find((l) => l.type === 'directional' || l.type === 'spot');
   if (!shadowLight) return null;
 
   const size = Math.min(512, Math.max(256, shadowLight.shadowMapSize ?? 512));
-  const depth = new Float32Array(size * size).fill(1.0);
+  const lightKey = JSON.stringify({
+    pos: shadowLight.position,
+    dir: shadowLight.direction,
+    size,
+    casters: evalFrame.layers
+      .filter((ev): ev is EvaluatedLayer & { layer: Layer3D } => ev.layer.kind === '3d')
+      .filter((ev) => ev.layer.meshType !== 'plane' && ev.layer.material.shadingModel !== 'water')
+      .map((ev) => [ev.id, ev.position, ev.rotation, ev.scale, ev.layer.meshType === 'cloth' ? evalFrame.frameIndex : 0]),
+  });
+
+  if (ctx && ctx.shadowCacheKey === lightKey && ctx.cachedShadowMap) {
+    return ctx.cachedShadowMap;
+  }
+
+  const depth =
+    ctx && ctx.shadowSize === size
+      ? ctx.shadowDepth.fill(1.0)
+      : new Float32Array(size * size).fill(1.0);
   const lightPos: Vec3 = shadowLight.position
     ? [...shadowLight.position]
     : shadowLight.direction
@@ -375,7 +554,7 @@ function buildHeadlessShadowMap(evalFrame: EvaluatedFrame): ShadowMapData | null
   for (const ev of evalFrame.layers) {
     if (ev.layer.kind !== '3d') continue;
     if (ev.layer.meshType === 'plane' || ev.layer.material.shadingModel === 'water') continue;
-    if (ev.layer.meshType === 'gltf') ensureGltfLoadedForNode(ev.layer.gltfUrl);
+    if (ev.layer.meshType === 'gltf') ensureGltfLoadedForNode(ev.layer.gltfUrl, baseDir);
 
     const mesh = getLayerMesh(ev.layer, evalFrame.frameIndex, evalFrame.fps);
     const positions =
@@ -420,12 +599,17 @@ function buildHeadlessShadowMap(evalFrame: EvaluatedFrame): ShadowMapData | null
     }
   }
 
-  return {
+  const out: ShadowMapData = {
     size,
     depth,
     viewProj,
     bias: shadowLight.shadowBias ?? 0.004,
   };
+  if (ctx && ctx.shadowSize === size) {
+    ctx.shadowCacheKey = lightKey;
+    ctx.cachedShadowMap = out;
+  }
+  return out;
 }
 
 function sampleShadowPcf3x3(shadow: ShadowMapData | null, worldPos: Vec3): number {
@@ -507,11 +691,24 @@ function rasterizeShaded3DMesh(
   evalFrame: EvaluatedFrame,
   ev: EvaluatedLayer,
   shadowMap: ShadowMapData | null,
-  renderPass: RenderPassMode
+  renderPass: RenderPassMode,
+  baseDir?: string
 ): void {
   if (ev.layer.kind !== '3d') return;
   const layer = ev.layer;
-  if (layer.meshType === 'gltf') ensureGltfLoadedForNode(layer.gltfUrl);
+  const approxRadius =
+    Math.max(
+      layer.radius ?? 120,
+      (layer.width ?? 160) * 0.65,
+      (layer.height ?? 160) * 0.65,
+      (layer.depth ?? 160) * 0.65
+    ) * Math.max(Math.abs(ev.scale[0]), Math.abs(ev.scale[1]), Math.abs(ev.scale[2]), 1);
+
+  if (!layer.fracture && !isLayerInFrustum(viewProj, ev.position, approxRadius)) {
+    return;
+  }
+
+  if (layer.meshType === 'gltf') ensureGltfLoadedForNode(layer.gltfUrl, baseDir);
 
   const model =
     ev.worldMatrix.length === 16
@@ -525,6 +722,8 @@ function rasterizeShaded3DMesh(
   const fog = evalFrame.environment.fog;
   const fogRgb01 = parseHexRgb01(fog.color);
   const fogSpan = Math.max(1, fog.far - fog.near);
+  const albedoTexture = mat.albedoMap ? loadImageRgba(mat.albedoMap, baseDir) : null;
+  const uvScale = mat.uvScale ?? 1;
 
   const keyLight =
     evalFrame.lights.find((l) => l.type === 'directional' || l.type === 'spot') ??
@@ -546,6 +745,14 @@ function rasterizeShaded3DMesh(
   const emissive = ev.emissiveIntensityOverride ?? mat.emissiveIntensity ?? 0;
   const outlineW = mat.outlineWidth ?? 0;
   const outlineRgb = parseHexRgba(mat.outlineColor ?? '#0B0C10', ev.opacity);
+  const canCullBackface =
+    ev.opacity > 0.98 &&
+    !mat.wireframe &&
+    mat.shadingModel !== 'glass' &&
+    mat.shadingModel !== 'water' &&
+    layer.meshType !== 'plane' &&
+    layer.meshType !== 'cloth' &&
+    layer.meshType !== 'customMesh';
 
   const drawSubGeometry = (
     positions: Float32Array,
@@ -553,11 +760,12 @@ function rasterizeShaded3DMesh(
     indices: Uint32Array,
     wireEdges: Uint32Array,
     colors: Float32Array | undefined,
+    uvs: Float32Array | undefined,
     subModel: Float32Array
   ): void => {
     const hasVertexColors = Boolean(colors && colors.length === positions.length);
+    const hasUvs = Boolean(uvs && uvs.length >= (positions.length / 3) * 2);
 
-    // Inverted-hull silhouette outline pass when enabled in beauty mode
     if (outlineW > 0.01 && renderPass === 'beauty' && !mat.wireframe) {
       const expand = outlineW * 1.45;
       for (let i = 0; i < indices.length; i += 3) {
@@ -598,9 +806,12 @@ function rasterizeShaded3DMesh(
 
     if (!mat.wireframe && renderPass !== 'wireframe') {
       for (let i = 0; i < indices.length; i += 3) {
-        const i0 = indices[i] * 3;
-        const i1 = indices[i + 1] * 3;
-        const i2 = indices[i + 2] * 3;
+        const idx0 = indices[i];
+        const idx1 = indices[i + 1];
+        const idx2 = indices[i + 2];
+        const i0 = idx0 * 3;
+        const i1 = idx1 * 3;
+        const i2 = idx2 * 3;
 
         const wp0 = transformPointMat4(subModel, [positions[i0], positions[i0 + 1], positions[i0 + 2]]);
         const wp1 = transformPointMat4(subModel, [positions[i1], positions[i1 + 1], positions[i1 + 2]]);
@@ -612,6 +823,10 @@ function rasterizeShaded3DMesh(
         if (!p0.visible && !p1.visible && !p2.visible) continue;
 
         const n0 = transformNormalMat4(subModel, [normals[i0], normals[i0 + 1], normals[i0 + 2]]);
+        const n1 = transformNormalMat4(subModel, [normals[i1], normals[i1 + 1], normals[i1 + 2]]);
+        const n2 = transformNormalMat4(subModel, [normals[i2], normals[i2 + 1], normals[i2 + 2]]);
+        const avgN = vec3Normalize([n0[0] + n1[0] + n2[0], n0[1] + n1[1] + n2[1], n0[2] + n1[2] + n2[2]]);
+
         const centroid: Vec3 = [
           (wp0[0] + wp1[0] + wp2[0]) / 3,
           (wp0[1] + wp1[1] + wp2[1]) / 3,
@@ -619,8 +834,18 @@ function rasterizeShaded3DMesh(
         ];
         const viewZ = (p0.w + p1.w + p2.w) / 3;
         const viewDir = vec3Normalize(vec3Sub(camera.position, centroid));
-        const faceDot = vec3Dot(n0, viewDir);
-        let N: Vec3 = faceDot < 0 ? [-n0[0], -n0[1], -n0[2]] : n0;
+
+        if (canCullBackface) {
+          const d0 = vec3Dot(n0, viewDir);
+          const d1 = vec3Dot(n1, viewDir);
+          const d2 = vec3Dot(n2, viewDir);
+          if (d0 < -0.18 && d1 < -0.18 && d2 < -0.18) {
+            continue;
+          }
+        }
+
+        const faceDot = vec3Dot(avgN, viewDir);
+        let N: Vec3 = faceDot < 0 ? [-avgN[0], -avgN[1], -avgN[2]] : avgN;
 
         if (renderPass === 'depth') {
           const d = Math.max(0, Math.min(1, 1 - (viewZ - 120) / 1800));
@@ -677,12 +902,35 @@ function rasterizeShaded3DMesh(
           ag = (colors[i0 + 1] + colors[i1 + 1] + colors[i2 + 1]) / 3;
           ab = (colors[i0 + 2] + colors[i1 + 2] + colors[i2 + 2]) / 3;
         }
+        const uvScaleArr = Array.isArray(mat.uvScale) ? mat.uvScale : undefined;
+        const uvSx = uvScaleArr ? uvScaleArr[0] : (typeof mat.uvScale === 'number' ? mat.uvScale : 1);
+        const uvSy = uvScaleArr ? uvScaleArr[1] : (typeof mat.uvScale === 'number' ? mat.uvScale : 1);
+        const uvScalar = (uvSx + uvSy) * 0.5;
+        if (albedoTexture) {
+          const u = hasUvs && uvs
+            ? ((uvs[idx0 * 2] + uvs[idx1 * 2] + uvs[idx2 * 2]) / 3) * uvSx
+            : (centroid[0] * 0.004 + 0.5) * uvSx;
+          const v = hasUvs && uvs
+            ? ((uvs[idx0 * 2 + 1] + uvs[idx1 * 2 + 1] + uvs[idx2 * 2 + 1]) / 3) * uvSy
+            : (centroid[2] * 0.004 + 0.5) * uvSy;
+          const sampled = sampleBilinearRgba(albedoTexture, u, v);
+          ar *= sampled[0];
+          ag *= sampled[1];
+          ab *= sampled[2];
+        }
         if (mat.proceduralTexture) {
-          const pc = evaluateProceduralTextureColor3D(centroid, mat.proceduralTexture, evalFrame.timeSec);
-          ar = pc[0];
-          ag = pc[1];
-          ab = pc[2];
-          N = evaluateProceduralBumpNormal3D(centroid, N, mat.proceduralTexture, evalFrame.timeSec);
+          const pc = evaluateProceduralTextureColor3D(centroid, mat.proceduralTexture, evalFrame.timeSec, uvScalar);
+          ar = albedoTexture ? ar * 0.65 + pc[0] * 0.35 : pc[0];
+          ag = albedoTexture ? ag * 0.65 + pc[1] * 0.35 : pc[1];
+          ab = albedoTexture ? ab * 0.65 + pc[2] * 0.35 : pc[2];
+          N = evaluateProceduralBumpNormal3D(
+            centroid,
+            N,
+            mat.proceduralTexture,
+            evalFrame.timeSec,
+            mat.bumpStrength,
+            uvScalar
+          );
         }
 
         const ndotl = Math.max(0, vec3Dot(N, keyDir));
@@ -728,7 +976,6 @@ function rasterizeShaded3DMesh(
           g = ag * wDiff * (1 - fresnel * 0.7) + skyG * fresnel * 0.7 + spec + ag * emissive;
           b = ab * wDiff * (1 - fresnel * 0.7) + skyB * fresnel * 0.7 + spec + ab * emissive;
         } else {
-          // Cook-Torrance GGX PBR
           const rough = Math.max(0.05, Math.min(1, mat.roughness));
           const metal = Math.max(0, Math.min(1, mat.metalness));
           const f0r = 0.04 * (1 - metal) + ar * metal;
@@ -841,7 +1088,7 @@ function rasterizeShaded3DMesh(
         wire[i * 2 + 4] = sh.indices[i + 2];
         wire[i * 2 + 5] = sh.indices[i];
       }
-      drawSubGeometry(sh.vertices, norms, sh.indices, wire, undefined, subM);
+      drawSubGeometry(sh.vertices, norms, sh.indices, wire, undefined, undefined, subM);
     }
     return;
   }
@@ -851,7 +1098,7 @@ function rasterizeShaded3DMesh(
     layer.skinWeights && ev.evaluatedBones
       ? applyLinearBlendSkinning(mesh.positions, layer.skinWeights, ev.evaluatedBones)
       : mesh.positions;
-  drawSubGeometry(positions, mesh.normals, mesh.indices, mesh.wireEdges, mesh.colors, model);
+  drawSubGeometry(positions, mesh.normals, mesh.indices, mesh.wireEdges, mesh.colors, mesh.uvs, model);
 }
 
 function drawSkeletonBonesRgba(
@@ -937,16 +1184,24 @@ function rasterize25DCard(
   const topY = (c0.y + c1.y) * 0.5;
 
   if (layer.metricLabel && cardPxW > 40) {
-    drawTtfText(buf, w, h, layer.metricLabel, leftX, topY + 18 * scale, Math.max(8, Math.round(10 * scale)), [142, 146, 155, Math.round(255 * ev.opacity)], 'left');
+    drawTtfText(buf, w, h, layer.metricLabel, leftX, topY + 18 * scale, Math.max(8, Math.round(10 * scale)), [142, 146, 155, Math.round(255 * ev.opacity)], 'left', {
+      maxWidth: cardPxW - 28 * scale,
+    });
   }
   if (layer.metricValue && cardPxW > 40) {
-    drawTtfText(buf, w, h, layer.metricValue, leftX, topY + 42 * scale, Math.max(12, Math.round(20 * scale)), accentCol, 'left');
+    drawTtfText(buf, w, h, layer.metricValue, leftX, topY + 42 * scale, Math.max(12, Math.round(20 * scale)), accentCol, 'left', {
+      maxWidth: cardPxW - 28 * scale,
+    });
   }
   if (layer.title && cardPxW > 40) {
-    drawTtfText(buf, w, h, layer.title, leftX, topY + cardPxH - 34 * scale, Math.max(9, Math.round(12 * scale)), [245, 245, 240, Math.round(255 * ev.opacity)], 'left');
+    drawTtfText(buf, w, h, layer.title, leftX, topY + cardPxH - 34 * scale, Math.max(9, Math.round(12 * scale)), [245, 245, 240, Math.round(255 * ev.opacity)], 'left', {
+      maxWidth: cardPxW - 28 * scale,
+    });
   }
   if (layer.subtitle && cardPxW > 40) {
-    drawTtfText(buf, w, h, layer.subtitle, leftX, topY + cardPxH - 16 * scale, Math.max(8, Math.round(10 * scale)), [142, 146, 155, Math.round(255 * ev.opacity)], 'left');
+    drawTtfText(buf, w, h, layer.subtitle, leftX, topY + cardPxH - 16 * scale, Math.max(8, Math.round(10 * scale)), [142, 146, 155, Math.round(255 * ev.opacity)], 'left', {
+      maxWidth: cardPxW - 28 * scale,
+    });
   }
 }
 
@@ -1017,6 +1272,256 @@ function rasterize27DLayer(
     const by = centerProj.y - 135 * sy;
     drawFilledRect(buf, w, h, centerProj.x - bw / 2, by - 11, bw, 22, [24, 27, 32, Math.round(230 * ev.opacity)], parseHexRgba(layer.sprite.badgeColor ?? '#E2E4E9', ev.opacity));
     drawTtfText(buf, w, h, layer.sprite.label, centerProj.x, by, 10, [245, 245, 240, Math.round(255 * ev.opacity)], 'center');
+  }
+}
+
+function rasterizeCharacterRigLayer(
+  buf: Uint8Array,
+  zBuf: Float32Array,
+  w: number,
+  h: number,
+  viewProj: Float32Array,
+  ev: EvaluatedLayer
+): void {
+  const ch = ev.characterState;
+  if (!ch) return;
+  const layer = ev.layer as CharacterRigLayer;
+  const centerProj = projectWorldPoint(ev.position, viewProj, w, h);
+  if (!centerProj.visible) return;
+  const persp = (h * 1.15) / Math.max(120, centerProj.w);
+  const sq = ch.squashScale;
+  const sx = ev.scale[0] * sq[0] * persp;
+  const sy = ev.scale[1] * sq[1] * persp;
+  const baseZ = centerProj.w;
+
+  const skinCol = parseHexRgba(ch.palette.skin, ev.opacity);
+  const hairCol = parseHexRgba(ch.palette.hair, ev.opacity);
+  const outfitCol = parseHexRgba(ch.palette.outfit, ev.opacity);
+  const accentCol = parseHexRgba(ch.palette.accent, ev.opacity);
+  const inkCol = parseHexRgba(ch.palette.ink, ev.opacity);
+  const lineW = ch.style === '2.7d-toon' ? Math.max(2, 2.8 * persp) : Math.max(1.5, 2.0 * persp);
+
+  const groundY = layer.groundY ?? -160;
+  const shadowProj = projectWorldPoint([ev.position[0], groundY, ev.position[2]], viewProj, w, h);
+  if (shadowProj.visible) {
+    const rx = Math.max(14, 48 * ev.scale[0] * persp);
+    const ry = Math.max(4, rx * 0.28);
+    for (let dy = -Math.ceil(ry); dy <= Math.ceil(ry); dy++) {
+      for (let dx = -Math.ceil(rx); dx <= Math.ceil(rx); dx++) {
+        const d2 = (dx * dx) / (rx * rx) + (dy * dy) / (ry * ry);
+        if (d2 <= 1) {
+          blendPx(buf, w, h, Math.round(shadowProj.x + dx), Math.round(shadowProj.y + dy), [
+            0,
+            0,
+            0,
+            Math.round(255 * (1 - d2) * 0.55 * ev.opacity),
+          ]);
+        }
+      }
+    }
+  }
+
+  const pt = (lx: number, ly: number): [number, number] => [
+    centerProj.x + lx * sx,
+    centerProj.y - ly * sy,
+  ];
+
+  // Pose-driven limb offsets
+  const t = ev.localTimeSec;
+  let bobY = Math.sin(t * 2.4) * 2.5;
+  let leftArmEnd: [number, number] = [-38, 12];
+  let rightArmEnd: [number, number] = [38, 12];
+  let legPhase = 0;
+
+  if (ch.pose === 'celebrate') {
+    bobY = Math.abs(Math.sin(t * 7.5)) * 10;
+    leftArmEnd = [-46, 68 + Math.cos(t * 7.5) * 6];
+    rightArmEnd = [46, 68 + Math.sin(t * 7.5) * 6];
+  } else if (ch.pose === 'shock') {
+    bobY = 6;
+    leftArmEnd = [-44, 52];
+    rightArmEnd = [44, 52];
+  } else if (ch.pose === 'shrug') {
+    leftArmEnd = [-38, 42];
+    rightArmEnd = [38, 42];
+  } else if (ch.pose === 'typing') {
+    const tap = Math.sin(t * 14) * 5;
+    leftArmEnd = [-22, 16 + tap];
+    rightArmEnd = [22, 16 - tap];
+  } else if (ch.pose === 'drill') {
+    const vib = Math.sin(t * 28) * 3;
+    leftArmEnd = [-30 + vib, 22];
+    rightArmEnd = [44 + vib, 28];
+  }
+
+  // Optional badge accessory on chest/shoulder
+  if (ch.accessories.includes('badge')) {
+    const c0 = pt(6, 20 + bobY);
+    drawFilledCircle(buf, w, h, c0[0], c0[1], Math.max(4, 7 * persp), accentCol, inkCol, 1);
+  }
+
+  // Legs
+  const hipL = pt(-12, -16 + bobY);
+  const hipR = pt(12, -16 + bobY);
+  const footL = pt(-16 - legPhase * 16, -68 + Math.max(0, legPhase) * 10);
+  const footR = pt(16 + legPhase * 16, -68 + Math.max(0, -legPhase) * 10);
+  const pantCol = ch.style === 'stickman-3d' ? inkCol : [30, 41, 59, Math.round(255 * ev.opacity)] as Rgba;
+  drawThickLine(buf, w, h, hipL[0], hipL[1], footL[0], footL[1], lineW * 2.2, pantCol);
+  drawThickLine(buf, w, h, hipR[0], hipR[1], footR[0], footR[1], lineW * 2.2, pantCol);
+
+  // Torso (layered quad for 2.7d-toon/3d-stylized or sleek core for stickman-3d)
+  const shL = pt(-20, 32 + bobY);
+  const shR = pt(20, 32 + bobY);
+  if (ch.style !== 'stickman-3d') {
+    const bL = pt(-17, -18 + bobY);
+    const bR = pt(17, -18 + bobY);
+    rasterizeTriangleZ(buf, zBuf, w, h, { x: shL[0], y: shL[1], depth: baseZ }, { x: shR[0], y: shR[1], depth: baseZ }, { x: bR[0], y: bR[1], depth: baseZ }, outfitCol);
+    rasterizeTriangleZ(buf, zBuf, w, h, { x: shL[0], y: shL[1], depth: baseZ }, { x: bR[0], y: bR[1], depth: baseZ }, { x: bL[0], y: bL[1], depth: baseZ }, outfitCol);
+    drawThickLine(buf, w, h, shL[0], shL[1], shR[0], shR[1], lineW, inkCol);
+    drawThickLine(buf, w, h, shR[0], shR[1], bR[0], bR[1], lineW, inkCol);
+    drawThickLine(buf, w, h, bR[0], bR[1], bL[0], bL[1], lineW, inkCol);
+    drawThickLine(buf, w, h, bL[0], bL[1], shL[0], shL[1], lineW, inkCol);
+  } else {
+    const spineBot = pt(0, -16 + bobY);
+    const spineTop = pt(0, 34 + bobY);
+    drawThickLine(buf, w, h, spineBot[0], spineBot[1], spineTop[0], spineTop[1], lineW * 2.4, outfitCol);
+  }
+
+  // Arms & hands
+  const lHand = pt(leftArmEnd[0], leftArmEnd[1] + bobY);
+  const rHand = pt(rightArmEnd[0], rightArmEnd[1] + bobY);
+  drawThickLine(buf, w, h, shL[0], shL[1], lHand[0], lHand[1], lineW * 1.9, outfitCol);
+  drawThickLine(buf, w, h, shR[0], shR[1], rHand[0], rHand[1], lineW * 1.9, outfitCol);
+  drawFilledCircle(buf, w, h, lHand[0], lHand[1], Math.max(3, 6 * persp), skinCol, inkCol, lineW * 0.7);
+  drawFilledCircle(buf, w, h, rHand[0], rHand[1], Math.max(3, 6 * persp), skinCol, inkCol, lineW * 0.7);
+
+  // Head
+  const [hx, hy] = pt(0, ch.headLocalOffset[1] + bobY);
+  const hr = Math.max(10, ch.headRadius * Math.max(sx, sy));
+  drawFilledCircle(buf, w, h, hx, hy, hr, skinCol, inkCol, lineW);
+
+  // Hair cap
+  drawFilledCircle(buf, w, h, hx, hy - hr * 0.24, hr * 1.02, hairCol);
+  drawFilledCircle(buf, w, h, hx, hy + hr * 0.08, hr * 0.86, skinCol);
+
+  // Hat or headphones accessory
+  if (ch.accessories.includes('hat')) {
+    drawFilledRect(buf, w, h, hx - hr * 1.25, hy - hr * 0.92, hr * 2.5, hr * 0.28, accentCol, inkCol);
+    drawFilledRect(buf, w, h, hx - hr * 0.8, hy - hr * 1.48, hr * 1.6, hr * 0.58, accentCol, inkCol);
+  }
+  if (ch.accessories.includes('headphones')) {
+    drawFilledCircle(buf, w, h, hx - hr * 1.04, hy, Math.max(3, hr * 0.28), accentCol, inkCol, 1.5);
+    drawFilledCircle(buf, w, h, hx + hr * 1.04, hy, Math.max(3, hr * 0.28), accentCol, inkCol, 1.5);
+  }
+
+  // Eyes (with deterministic blink closure)
+  const eyeY = hy - hr * 0.04;
+  const eyeSep = hr * 0.36;
+  const eyeR = Math.max(2, hr * 0.16);
+  const lidOpen = Math.max(0.08, 1 - ch.blinkAmount);
+
+  if (lidOpen < 0.28) {
+    drawThickLine(buf, w, h, hx - eyeSep - eyeR, eyeY, hx - eyeSep + eyeR, eyeY, Math.max(1.5, eyeR * 0.45), inkCol);
+    drawThickLine(buf, w, h, hx + eyeSep - eyeR, eyeY, hx + eyeSep + eyeR, eyeY, Math.max(1.5, eyeR * 0.45), inkCol);
+  } else {
+    drawFilledCircle(buf, w, h, hx - eyeSep, eyeY, eyeR, [255, 255, 255, 255], inkCol, 1);
+    drawFilledCircle(buf, w, h, hx + eyeSep, eyeY, eyeR, [255, 255, 255, 255], inkCol, 1);
+    drawFilledCircle(buf, w, h, hx - eyeSep, eyeY, Math.max(1, eyeR * 0.55), inkCol);
+    drawFilledCircle(buf, w, h, hx + eyeSep, eyeY, Math.max(1, eyeR * 0.55), inkCol);
+  }
+
+  // Eyebrows based on expression
+  const browTilt =
+    ch.expression === 'worried' || ch.expression === 'sad'
+      ? -hr * 0.08
+      : ch.expression === 'thinking'
+        ? hr * 0.09
+        : ch.expression === 'surprised' || ch.expression === 'shock'
+          ? -hr * 0.14
+          : 0;
+  drawThickLine(buf, w, h, hx - eyeSep - eyeR, eyeY - eyeR * 1.45 - browTilt, hx - eyeSep + eyeR, eyeY - eyeR * 1.45 + browTilt, Math.max(1.5, eyeR * 0.45), hairCol);
+  drawThickLine(buf, w, h, hx + eyeSep - eyeR, eyeY - eyeR * 1.45 + browTilt, hx + eyeSep + eyeR, eyeY - eyeR * 1.45 - browTilt, Math.max(1.5, eyeR * 0.45), hairCol);
+
+  if (ch.accessories.includes('glasses')) {
+    const gw = eyeR * 2.4;
+    const gh = eyeR * 1.8;
+    drawFilledRect(buf, w, h, hx - eyeSep - gw * 0.5, eyeY - gh * 0.5, gw, gh, [160, 210, 255, 38], inkCol);
+    drawFilledRect(buf, w, h, hx + eyeSep - gw * 0.5, eyeY - gh * 0.5, gw, gh, [160, 210, 255, 38], inkCol);
+    drawThickLine(buf, w, h, hx - eyeSep + gw * 0.5, eyeY, hx + eyeSep - gw * 0.5, eyeY, 1.5, inkCol);
+  }
+
+  // Viseme mouth shape driven by audio RMS/ZCR or mouthOpen keyframes
+  const mouthY = hy + hr * 0.42;
+  const mouthW = hr * (ch.mouthViseme === 'ee' ? 0.55 : ch.mouthViseme === 'oh' ? 0.28 : 0.42);
+  const mouthH = Math.max(2, hr * 0.34 * ch.mouthOpen);
+  if (ch.mouthViseme === 'closed' || ch.mouthOpen < 0.12) {
+    const smile = ch.expression === 'happy' ? hr * 0.08 : 0;
+    drawThickLine(buf, w, h, hx - mouthW * 0.8, mouthY - smile, hx, mouthY + smile, Math.max(1.5, hr * 0.08), inkCol);
+    drawThickLine(buf, w, h, hx, mouthY + smile, hx + mouthW * 0.8, mouthY - smile, Math.max(1.5, hr * 0.08), inkCol);
+  } else if (ch.mouthViseme === 'oh') {
+    drawFilledCircle(buf, w, h, hx, mouthY, Math.max(2.5, mouthH * 0.9), [120, 24, 38, Math.round(255 * ev.opacity)], inkCol, 1.5);
+  } else {
+    drawFilledRect(buf, w, h, hx - mouthW * 0.5, mouthY - mouthH * 0.5, mouthW, mouthH, [120, 24, 38, Math.round(255 * ev.opacity)], inkCol);
+    if (ch.mouthViseme === 'ee') {
+      drawFilledRect(buf, w, h, hx - mouthW * 0.4, mouthY - mouthH * 0.45, mouthW * 0.8, Math.max(1, mouthH * 0.35), [250, 250, 252, Math.round(255 * ev.opacity)]);
+    }
+  }
+}
+
+function rasterizeVideoLayer(
+  buf: Uint8Array,
+  w: number,
+  h: number,
+  viewProj: Float32Array,
+  ev: EvaluatedLayer,
+  baseDir?: string
+): void {
+  const layer = ev.layer as VideoLayer;
+  const srcTime = ev.videoSourceTimeSec ?? 0;
+  const decoder = getVideoClipDecoder(layer.src, baseDir, Math.min(960, w));
+  const raster = decoder?.getFrameAtTime(srcTime) ?? loadImageRgba(layer.src, baseDir);
+  if (!raster) return;
+
+  const proj = projectWorldPoint(ev.position, viewProj, w, h);
+  if (!proj.visible) return;
+  const scale = layer.renderAs3DQuad ? (h * 1.12) / Math.max(120, proj.w) : 1;
+  const targetW = Math.max(8, Math.round((layer.width ?? raster.width) * ev.scale[0] * scale));
+  const targetH = Math.max(8, Math.round((layer.height ?? raster.height) * ev.scale[1] * scale));
+  const x0 = Math.round(proj.x - targetW * 0.5);
+  const y0 = Math.round(proj.y - targetH * 0.5);
+  const x1 = Math.min(w - 1, x0 + targetW - 1);
+  const y1 = Math.min(h - 1, y0 + targetH - 1);
+  const xStart = Math.max(0, x0);
+  const yStart = Math.max(0, y0);
+
+  const keyEnabled = layer.chromaKey?.enabled === true;
+  const keyRgb = keyEnabled ? parseHexRgb01(layer.chromaKey?.color ?? '#00FF00') : [0, 1, 0];
+  const sim = layer.chromaKey?.similarity ?? 0.25;
+  const smooth = Math.max(0.02, layer.chromaKey?.smoothness ?? 0.12);
+
+  for (let py = yStart; py <= y1; py++) {
+    const v = (py - y0) / Math.max(1, targetH - 1);
+    for (let px = xStart; px <= x1; px++) {
+      const u = (px - x0) / Math.max(1, targetW - 1);
+      const [r01, g01, b01, a01] = sampleBilinearRgba(raster, u, v);
+      let alpha = a01 * ev.opacity;
+      if (keyEnabled) {
+        const dist = Math.hypot(r01 - keyRgb[0], g01 - keyRgb[1], b01 - keyRgb[2]);
+        if (dist <= sim) {
+          alpha = 0;
+        } else if (dist < sim + smooth) {
+          alpha *= (dist - sim) / smooth;
+        }
+      }
+      if (alpha > 0.01) {
+        blendPx(buf, w, h, px, py, [
+          Math.round(r01 * 255),
+          Math.round(g01 * 255),
+          Math.round(b01 * 255),
+          Math.round(alpha * 255),
+        ]);
+      }
+    }
   }
 }
 
@@ -1215,7 +1720,179 @@ function rasterize2DLayer(
       fontPath: txt.fontPath,
       strokeColor: strokeCol,
       strokeWidth: txt.strokeWidth ? Math.max(1, Math.round(txt.strokeWidth * scale)) : 1,
+      maxWidth: w * 0.9,
+      lineHeight: txt.lineHeight,
     });
+  }
+}
+
+const POISSON_8: Array<[number, number]> = [
+  [-0.613, 0.592],
+  [0.17, 0.875],
+  [0.712, 0.341],
+  [0.448, -0.716],
+  [-0.391, -0.822],
+  [-0.867, -0.244],
+  [0.095, -0.312],
+  [-0.228, 0.247],
+];
+
+function applySsao(
+  rgba: Uint8Array,
+  zBuf: Float32Array,
+  w: number,
+  h: number,
+  cfg: SsaoConfig,
+  ctx?: HeadlessRenderContext
+): void {
+  const hw = ctx ? ctx.halfW : Math.max(16, Math.floor(w / 2));
+  const hh = ctx ? ctx.halfH : Math.max(16, Math.floor(h / 2));
+  const occRaw = ctx ? ctx.ssaoRaw : new Float32Array(hw * hh);
+  const occBlur = ctx ? ctx.ssaoBlur : new Float32Array(hw * hh);
+
+  const radius = Math.max(3, Math.min(48, cfg.radius ?? 18)) * 0.5;
+  const bias = Math.max(0.5, cfg.bias ?? 4.0);
+  const intensity = Math.max(0, Math.min(2.0, cfg.intensity ?? 0.55));
+  const taps = Math.max(4, Math.min(8, cfg.samples ?? 8));
+  const seed = cfg.seed ?? 97;
+
+  for (let y = 0; y < hh; y++) {
+    const fy = Math.min(h - 1, y * 2);
+    for (let x = 0; x < hw; x++) {
+      const fx = Math.min(w - 1, x * 2);
+      const d = zBuf[fy * w + fx];
+      if (!Number.isFinite(d) || d > 50000) {
+        occRaw[y * hw + x] = 0;
+        continue;
+      }
+
+      const hVal = ((Math.imul(x + 17, 73856093) ^ Math.imul(y + 31, 19349663) ^ seed) >>> 0) % 628;
+      const ang = hVal * 0.01;
+      const ca = Math.cos(ang);
+      const sa = Math.sin(ang);
+
+      let occ = 0;
+      for (let t = 0; t < taps; t++) {
+        const [ox, oy] = POISSON_8[t];
+        const rx = (ox * ca - oy * sa) * radius;
+        const ry = (ox * sa + oy * ca) * radius;
+        const sx = Math.max(0, Math.min(w - 1, Math.round(fx + rx)));
+        const sy = Math.max(0, Math.min(h - 1, Math.round(fy + ry)));
+        const sd = zBuf[sy * w + sx];
+        if (Number.isFinite(sd) && sd < d - bias && d - sd < radius * 16) {
+          occ += 1;
+        }
+      }
+      occRaw[y * hw + x] = occ / taps;
+    }
+  }
+
+  // Bilateral box blur preserving depth edges
+  for (let y = 0; y < hh; y++) {
+    for (let x = 0; x < hw; x++) {
+      const cDepth = zBuf[Math.min(h - 1, y * 2) * w + Math.min(w - 1, x * 2)];
+      let sum = 0;
+      let weightSum = 0;
+      for (let dy = -1; dy <= 1; dy++) {
+        const ny = Math.max(0, Math.min(hh - 1, y + dy));
+        for (let dx = -1; dx <= 1; dx++) {
+          const nx = Math.max(0, Math.min(hw - 1, x + dx));
+          const nDepth = zBuf[Math.min(h - 1, ny * 2) * w + Math.min(w - 1, nx * 2)];
+          const diff = Number.isFinite(cDepth) && Number.isFinite(nDepth) ? Math.abs(cDepth - nDepth) : 0;
+          const wt = diff > 65 ? 0.1 : 1.0;
+          sum += occRaw[ny * hw + nx] * wt;
+          weightSum += wt;
+        }
+      }
+      occBlur[y * hw + x] = weightSum > 0 ? sum / weightSum : occRaw[y * hw + x];
+    }
+  }
+
+  for (let y = 0; y < h; y++) {
+    const hy = Math.min(hh - 1, y >> 1);
+    for (let x = 0; x < w; x++) {
+      const hx = Math.min(hw - 1, x >> 1);
+      const darken = Math.max(0.25, 1 - occBlur[hy * hw + hx] * intensity);
+      const oi = (y * w + x) * 4;
+      rgba[oi] = Math.round(rgba[oi] * darken);
+      rgba[oi + 1] = Math.round(rgba[oi + 1] * darken);
+      rgba[oi + 2] = Math.round(rgba[oi + 2] * darken);
+    }
+  }
+}
+
+function applyDepthOfField(
+  rgba: Uint8Array,
+  zBuf: Float32Array,
+  w: number,
+  h: number,
+  dof: CameraDofConfig,
+  ctx?: HeadlessRenderContext
+): void {
+  const aperture = Math.max(0, Math.min(1, dof.aperture));
+  const maxBlur = Math.max(1, Math.min(16, Math.round(dof.maxBlur)));
+  const focal = Math.max(50, dof.focalDistance);
+  if (aperture < 0.01) return;
+
+  const tmp = ctx ? ctx.dofTmp : new Float32Array(w * h * 4);
+  const computeCoc = (d: number): number => {
+    if (!Number.isFinite(d) || d > 50000) return maxBlur * aperture;
+    const coc = (Math.abs(d - focal) / focal) * aperture * maxBlur * 2.2;
+    return Math.max(0, Math.min(maxBlur, Math.round(coc)));
+  };
+
+  // Pass 1: Horizontal separable CoC blur
+  for (let y = 0; y < h; y++) {
+    const row = y * w;
+    for (let x = 0; x < w; x++) {
+      const rad = computeCoc(zBuf[row + x]);
+      const ti = (row + x) * 4;
+      if (rad <= 0) {
+        const si = ti;
+        tmp[ti] = rgba[si];
+        tmp[ti + 1] = rgba[si + 1];
+        tmp[ti + 2] = rgba[si + 2];
+        tmp[ti + 3] = rgba[si + 3];
+        continue;
+      }
+      let r = 0, g = 0, b = 0, wt = 0;
+      const step = rad > 6 ? 2 : 1;
+      for (let k = -rad; k <= rad; k += step) {
+        const sx = Math.max(0, Math.min(w - 1, x + k));
+        const si = (row + sx) * 4;
+        r += rgba[si];
+        g += rgba[si + 1];
+        b += rgba[si + 2];
+        wt++;
+      }
+      tmp[ti] = r / wt;
+      tmp[ti + 1] = g / wt;
+      tmp[ti + 2] = b / wt;
+      tmp[ti + 3] = 255;
+    }
+  }
+
+  // Pass 2: Vertical separable CoC blur
+  for (let y = 0; y < h; y++) {
+    const row = y * w;
+    for (let x = 0; x < w; x++) {
+      const rad = computeCoc(zBuf[row + x]);
+      if (rad <= 0) continue;
+      let r = 0, g = 0, b = 0, wt = 0;
+      const step = rad > 6 ? 2 : 1;
+      for (let k = -rad; k <= rad; k += step) {
+        const sy = Math.max(0, Math.min(h - 1, y + k));
+        const si = (sy * w + x) * 4;
+        r += tmp[si];
+        g += tmp[si + 1];
+        b += tmp[si + 2];
+        wt++;
+      }
+      const oi = (row + x) * 4;
+      rgba[oi] = Math.round(r / wt);
+      rgba[oi + 1] = Math.round(g / wt);
+      rgba[oi + 2] = Math.round(b / wt);
+    }
   }
 }
 
@@ -1227,7 +1904,8 @@ function applyHeadlessGodRays(
   h: number,
   sunDirection: Vec3,
   sunColor: string,
-  cfg: { intensity: number; decay: number; density: number; samples?: number }
+  cfg: { intensity: number; decay: number; density: number; samples?: number },
+  ctx?: HeadlessRenderContext
 ): void {
   const sunWorld: Vec3 = [
     camera.target[0] + sunDirection[0] * 1400,
@@ -1238,13 +1916,13 @@ function applyHeadlessGodRays(
   const sx = proj.visible ? proj.x : w * 0.72;
   const sy = proj.visible ? proj.y : h * 0.22;
 
-  const dw = Math.max(48, Math.floor(w / 4));
-  const dh = Math.max(32, Math.floor(h / 4));
-  const rays = new Float32Array(dw * dh);
+  const dw = ctx ? ctx.quarterW : Math.max(16, Math.floor(w / 4));
+  const dh = ctx ? ctx.quarterH : Math.max(16, Math.floor(h / 4));
+  const rays = ctx ? ctx.godRaysBuf : new Float32Array(dw * dh);
   const sunX = (sx / w) * dw;
   const sunY = (sy / h) * dh;
   const sunRgb = parseHexRgb01(sunColor);
-  const samples = Math.max(8, Math.min(32, cfg.samples ?? 20));
+  const samples = Math.max(8, Math.min(24, cfg.samples ?? 16));
   const decay = Math.max(0.75, Math.min(0.99, cfg.decay));
   const density = Math.max(0.1, Math.min(2, cfg.density));
   const intensity = Math.max(0, Math.min(2, cfg.intensity));
@@ -1274,10 +1952,18 @@ function applyHeadlessGodRays(
   }
 
   for (let y = 0; y < h; y++) {
-    const dy = Math.min(dh - 1, Math.floor((y / h) * dh));
+    const fy = (y / h) * (dh - 1);
+    const y0 = Math.floor(fy);
+    const y1 = Math.min(dh - 1, y0 + 1);
+    const ty = fy - y0;
     for (let x = 0; x < w; x++) {
-      const dx = Math.min(dw - 1, Math.floor((x / w) * dw));
-      const v = rays[dy * dw + dx] * 255;
+      const fx = (x / w) * (dw - 1);
+      const x0 = Math.floor(fx);
+      const x1 = Math.min(dw - 1, x0 + 1);
+      const tx = fx - x0;
+      const v0 = rays[y0 * dw + x0] * (1 - tx) + rays[y0 * dw + x1] * tx;
+      const v1 = rays[y1 * dw + x0] * (1 - tx) + rays[y1 * dw + x1] * tx;
+      const v = (v0 * (1 - ty) + v1 * ty) * 255;
       const oi = (y * w + x) * 4;
       rgba[oi] = Math.min(255, Math.round(rgba[oi] + v * sunRgb[0]));
       rgba[oi + 1] = Math.min(255, Math.round(rgba[oi + 1] + v * sunRgb[1]));
@@ -1291,13 +1977,16 @@ function applyHeadlessBloom(
   w: number,
   h: number,
   threshold: number,
-  intensity: number
+  intensity: number,
+  ctx?: HeadlessRenderContext
 ): void {
-  const dw = Math.max(16, Math.floor(w / 4));
-  const dh = Math.max(16, Math.floor(h / 4));
-  const bright = new Float32Array(dw * dh * 3);
-  const thresh255 = Math.max(10, Math.min(254, threshold * 255));
+  const dw = ctx ? ctx.quarterW : Math.max(16, Math.floor(w / 4));
+  const dh = ctx ? ctx.quarterH : Math.max(16, Math.floor(h / 4));
+  const bright = ctx ? ctx.bloomBright : new Float32Array(dw * dh * 3);
+  const tmp = ctx ? ctx.bloomTmp : new Float32Array(dw * dh * 3);
+  bright.fill(0);
 
+  const thresh255 = Math.max(10, Math.min(254, threshold * 255));
   for (let dy = 0; dy < dh; dy++) {
     const sy = Math.min(h - 1, Math.floor((dy + 0.5) * (h / dh)));
     for (let dx = 0; dx < dw; dx++) {
@@ -1317,7 +2006,6 @@ function applyHeadlessBloom(
     }
   }
 
-  const tmp = new Float32Array(bright.length);
   const rad = 3;
   const span = rad * 2 + 1;
   for (let y = 0; y < dh; y++) {
@@ -1379,9 +2067,26 @@ function applyHeadlessBloom(
   }
 }
 
-function acesToneMap(x: number): number {
-  const a = 2.51, b = 0.03, c = 2.43, d = 0.59, e = 0.14;
-  return Math.max(0, Math.min(1, (x * (a * x + b)) / (x * (c * x + d) + e)));
+function getOrBuildVignetteLut(
+  w: number,
+  h: number,
+  vignette: number,
+  ctx?: HeadlessRenderContext
+): Float32Array {
+  const key = `${w}x${h}:${vignette.toFixed(4)}`;
+  if (ctx && ctx.vignetteLutKey === key) return ctx.vignetteLut;
+  const lut = ctx ? ctx.vignetteLut : new Float32Array(w * h);
+  for (let y = 0; y < h; y++) {
+    const ny = (y / h) * 2 - 1;
+    const ny2 = ny * ny;
+    const row = y * w;
+    for (let x = 0; x < w; x++) {
+      const nx = (x / w) * 2 - 1;
+      lut[row + x] = Math.max(0.1, 1 - (nx * nx + ny2) * vignette * 0.45);
+    }
+  }
+  if (ctx) ctx.vignetteLutKey = key;
+  return lut;
 }
 
 function applyHeadlessCinemaPostProcess(
@@ -1389,7 +2094,8 @@ function applyHeadlessCinemaPostProcess(
   w: number,
   h: number,
   cfg: PostProcessConfig,
-  frameIndex: number
+  frameIndex: number,
+  ctx?: HeadlessRenderContext
 ): void {
   const tone = cfg.toneMapping ?? 'none';
   const exposure = cfg.exposure ?? 1;
@@ -1411,17 +2117,25 @@ function applyHeadlessCinemaPostProcess(
     Boolean(grade);
 
   if (needsPass) {
-    const copy = ca > 0.001 ? new Uint8Array(rgba) : null;
+    let copy: Uint8Array | null = null;
+    if (ca > 0.001) {
+      copy = ctx ? ctx.copyBuf : new Uint8Array(rgba.length);
+      copy.set(rgba);
+    }
     const caPx = Math.round(ca * 8);
     const rng = mulberry32((frameIndex * 7919 + 1337) >>> 0);
     const sh = grade?.shadowsRgb ?? [1, 1, 1];
     const mid = grade?.midtonesRgb ?? [1, 1, 1];
     const hi = grade?.highlightsRgb ?? [1, 1, 1];
+    const lut = ctx?.acesGammaLut;
+    const vigLut = vignette > 0.001 ? getOrBuildVignetteLut(w, h, vignette, ctx) : null;
+    const lutScale = (LUT_SIZE - 1) / LUT_MAX_LINEAR;
 
     for (let y = 0; y < h; y++) {
-      const ny = (y / h) * 2 - 1;
+      const rowOff = y * w;
       for (let x = 0; x < w; x++) {
-        const i = (y * w + x) * 4;
+        const px = rowOff + x;
+        const i = px * 4;
         let r = rgba[i] / 255;
         let g = rgba[i + 1] / 255;
         let b = rgba[i + 2] / 255;
@@ -1429,8 +2143,8 @@ function applyHeadlessCinemaPostProcess(
         if (copy && caPx > 0) {
           const rx = Math.max(0, Math.min(w - 1, x - caPx));
           const bx = Math.max(0, Math.min(w - 1, x + caPx));
-          r = copy[(y * w + rx) * 4] / 255;
-          b = copy[(y * w + bx) * 4 + 2] / 255;
+          r = copy[(rowOff + rx) * 4] / 255;
+          b = copy[(rowOff + bx) * 4 + 2] / 255;
         }
 
         r *= exposure;
@@ -1438,9 +2152,15 @@ function applyHeadlessCinemaPostProcess(
         b *= exposure;
 
         if (tone === 'aces') {
-          r = acesToneMap(r);
-          g = acesToneMap(g);
-          b = acesToneMap(b);
+          if (lut) {
+            r = lut[Math.max(0, Math.min(LUT_SIZE - 1, Math.round(r * lutScale)))] / 255;
+            g = lut[Math.max(0, Math.min(LUT_SIZE - 1, Math.round(g * lutScale)))] / 255;
+            b = lut[Math.max(0, Math.min(LUT_SIZE - 1, Math.round(b * lutScale)))] / 255;
+          } else {
+            r = Math.max(0, Math.min(1, (r * (2.51 * r + 0.03)) / (r * (2.43 * r + 0.59) + 0.14)));
+            g = Math.max(0, Math.min(1, (g * (2.51 * g + 0.03)) / (g * (2.43 * g + 0.59) + 0.14)));
+            b = Math.max(0, Math.min(1, (b * (2.51 * b + 0.03)) / (b * (2.43 * b + 0.59) + 0.14)));
+          }
         } else if (tone === 'reinhard') {
           r = r / (1 + r);
           g = g / (1 + g);
@@ -1466,9 +2186,8 @@ function applyHeadlessCinemaPostProcess(
         g = l + (g - l) * saturation;
         b = l + (b - l) * saturation;
 
-        if (vignette > 0.001) {
-          const nx = (x / w) * 2 - 1;
-          const vig = Math.max(0.1, 1 - (nx * nx + ny * ny) * vignette * 0.45);
+        if (vigLut) {
+          const vig = vigLut[px];
           r *= vig;
           g *= vig;
           b *= vig;
@@ -1508,21 +2227,219 @@ function applyHeadlessCinemaPostProcess(
   }
 }
 
-export function renderHeadlessPreviewRgba(
+function renderCaptionsOverlay(
+  rgba: Uint8Array,
+  w: number,
+  h: number,
+  evaluated: EvaluatedFrame
+): void {
+  if (!evaluated.activeCaption || evaluated.activeCaption.words.length === 0) return;
+  const cap = evaluated.activeCaption;
+  const cy = h * cap.positionY;
+  const baseFontPx = Math.max(12, Math.round(((cap.fontSize * w) / 1280) * 0.72));
+  const phrase = cap.words.map((word) => word.word.toUpperCase()).join(' ');
+
+  if (cap.style === 'subtitle-rail') {
+    drawFilledRect(rgba, w, h, 0, cy - baseFontPx * 0.95, w, baseFontPx * 1.9, [18, 18, 20, 210]);
+  } else if (cap.style === 'editorial-box') {
+    const estW = Math.min(w - 24, measureTtfTextWidth(phrase, baseFontPx) + 36);
+    drawFilledRect(rgba, w, h, (w - estW) / 2, cy - baseFontPx, estW, baseFontPx * 2, [24, 27, 32, 235], [245, 245, 240, 60]);
+  }
+
+  const spaceAdv = Math.max(5, Math.round(baseFontPx * 0.34));
+  const wordLayouts = cap.words.map((cw) => {
+    const label = cw.word.toUpperCase();
+    const scaleMult = cw.active ? Math.max(1.0, cw.popScale || 1.12) : 1.0;
+    const fpx = Math.max(12, Math.round(baseFontPx * scaleMult));
+    const adv = measureTtfTextWidth(label, fpx);
+    return { cw, label, fpx, adv };
+  });
+
+  const totalLineW =
+    wordLayouts.reduce((s, item) => s + item.adv, 0) +
+    Math.max(0, wordLayouts.length - 1) * spaceAdv;
+
+  let cursorX = w * 0.5 - totalLineW * 0.5;
+  for (const item of wordLayouts) {
+    const col: Rgba = !item.cw.active
+      ? [255, 255, 255, 255]
+      : item.cw.emphasis === 'alert'
+        ? parseHexRgba(cap.alertColor, 1)
+        : parseHexRgba(cap.highlightColor, 1);
+
+    drawTtfText(
+      rgba,
+      w,
+      h,
+      item.label,
+      cursorX + item.adv * 0.5,
+      cy,
+      item.fpx,
+      col,
+      'center',
+      {
+        strokeColor: [0, 0, 0, 255],
+        strokeWidth: item.cw.active ? 2 : 1,
+      }
+    );
+    cursorX += item.adv + spaceAdv;
+  }
+}
+
+function compositeTransitionFrames(
+  outBuf: Uint8Array,
+  outScene: Uint8Array,
+  inScene: Uint8Array,
+  w: number,
+  h: number,
+  type: string,
+  pRaw: number,
+  direction: string,
+  frameIndex: number
+): void {
+  const p = Math.max(0, Math.min(1, pRaw));
+  const inv = 1 - p;
+
+  if (type === 'crossDissolve') {
+    for (let i = 0; i < outBuf.length; i += 4) {
+      outBuf[i] = Math.round(outScene[i] * inv + inScene[i] * p);
+      outBuf[i + 1] = Math.round(outScene[i + 1] * inv + inScene[i + 1] * p);
+      outBuf[i + 2] = Math.round(outScene[i + 2] * inv + inScene[i + 2] * p);
+      outBuf[i + 3] = 255;
+    }
+    return;
+  }
+
+  if (type === 'whipPan') {
+    const horiz = direction === 'left' || direction === 'right';
+    const sign = direction === 'right' || direction === 'down' ? 1 : -1;
+    const shiftX = horiz ? Math.round(p * w * sign) : 0;
+    const shiftY = horiz ? 0 : Math.round(p * h * sign);
+    const outShiftX = horiz ? shiftX : 0;
+    const inShiftX = horiz ? shiftX - w * sign : 0;
+    const outShiftY = horiz ? 0 : shiftY;
+    const inShiftY = horiz ? 0 : shiftY - h * sign;
+    const blurTaps = 5;
+    const blurSpan = Math.round(Math.sin(p * Math.PI) * (horiz ? w * 0.04 : h * 0.04));
+
+    for (let y = 0; y < h; y++) {
+      for (let x = 0; x < w; x++) {
+        let r = 0, g = 0, b = 0;
+        for (let k = -2; k <= 2; k++) {
+          const sx = x + Math.round((horiz ? k : 0) * (blurSpan / 2));
+          const sy = y + Math.round((horiz ? 0 : k) * (blurSpan / 2));
+          const ox = sx - outShiftX;
+          const oy = sy - outShiftY;
+          if (ox >= 0 && ox < w && oy >= 0 && oy < h) {
+            const idx = (oy * w + ox) * 4;
+            r += outScene[idx];
+            g += outScene[idx + 1];
+            b += outScene[idx + 2];
+          } else {
+            const ix = Math.max(0, Math.min(w - 1, sx - inShiftX));
+            const iy = Math.max(0, Math.min(h - 1, sy - inShiftY));
+            const idx = (iy * w + ix) * 4;
+            r += inScene[idx];
+            g += inScene[idx + 1];
+            b += inScene[idx + 2];
+          }
+        }
+        const oi = (y * w + x) * 4;
+        outBuf[oi] = Math.round(r / blurTaps);
+        outBuf[oi + 1] = Math.round(g / blurTaps);
+        outBuf[oi + 2] = Math.round(b / blurTaps);
+        outBuf[oi + 3] = 255;
+      }
+    }
+    return;
+  }
+
+  if (type === 'zoomThrough') {
+    const outZoom = 1 + p * 0.85;
+    const inZoom = 1.6 - p * 0.6;
+    const cx = w * 0.5;
+    const cy = h * 0.5;
+    for (let y = 0; y < h; y++) {
+      for (let x = 0; x < w; x++) {
+        const ox = Math.max(0, Math.min(w - 1, Math.round(cx + (x - cx) / outZoom)));
+        const oy = Math.max(0, Math.min(h - 1, Math.round(cy + (y - cy) / outZoom)));
+        const ix = Math.max(0, Math.min(w - 1, Math.round(cx + (x - cx) / inZoom)));
+        const iy = Math.max(0, Math.min(h - 1, Math.round(cy + (y - cy) / inZoom)));
+        const oIdx = (oy * w + ox) * 4;
+        const iIdx = (iy * w + ix) * 4;
+        const dst = (y * w + x) * 4;
+        outBuf[dst] = Math.round(outScene[oIdx] * inv + inScene[iIdx] * p);
+        outBuf[dst + 1] = Math.round(outScene[oIdx + 1] * inv + inScene[iIdx + 1] * p);
+        outBuf[dst + 2] = Math.round(outScene[oIdx + 2] * inv + inScene[iIdx + 2] * p);
+        outBuf[dst + 3] = 255;
+      }
+    }
+    return;
+  }
+
+  if (type === 'lumaWipe') {
+    for (let i = 0; i < outBuf.length; i += 4) {
+      const lum = (0.2126 * outScene[i] + 0.7152 * outScene[i + 1] + 0.0722 * outScene[i + 2]) / 255;
+      const blend = Math.max(0, Math.min(1, (p * 1.15 - lum + 0.15) / 0.18));
+      outBuf[i] = Math.round(outScene[i] * (1 - blend) + inScene[i] * blend);
+      outBuf[i + 1] = Math.round(outScene[i + 1] * (1 - blend) + inScene[i + 1] * blend);
+      outBuf[i + 2] = Math.round(outScene[i + 2] * (1 - blend) + inScene[i + 2] * blend);
+      outBuf[i + 3] = 255;
+    }
+    return;
+  }
+
+  if (type === 'flashCut') {
+    const flash = Math.sin(p * Math.PI) * 190;
+    for (let i = 0; i < outBuf.length; i += 4) {
+      const br = outScene[i] * inv + inScene[i] * p;
+      const bg = outScene[i + 1] * inv + inScene[i + 1] * p;
+      const bb = outScene[i + 2] * inv + inScene[i + 2] * p;
+      outBuf[i] = Math.min(255, Math.round(br + flash));
+      outBuf[i + 1] = Math.min(255, Math.round(bg + flash * 0.96));
+      outBuf[i + 2] = Math.min(255, Math.round(bb + flash * 0.88));
+      outBuf[i + 3] = 255;
+    }
+    return;
+  }
+
+  // glitchCut
+  const rng = mulberry32((frameIndex * 997 + Math.round(p * 1000)) >>> 0);
+  const sliceH = Math.max(6, Math.round(h / 18));
+  for (let y = 0; y < h; y++) {
+    const sliceIdx = Math.floor(y / sliceH);
+    const jitter = ((rng() - 0.5) * 48 * Math.sin(p * Math.PI)) | 0;
+    const pickIn = (sliceIdx * 17 + Math.round(p * 10)) % 10 < Math.round(p * 10);
+    const src = pickIn ? inScene : outScene;
+    const rowOff = y * w;
+    for (let x = 0; x < w; x++) {
+      const sx = Math.max(0, Math.min(w - 1, x + jitter));
+      const si = (rowOff + sx) * 4;
+      const di = (rowOff + x) * 4;
+      outBuf[di] = src[si];
+      outBuf[di + 1] = src[si + 1];
+      outBuf[di + 2] = src[si + 2];
+      outBuf[di + 3] = 255;
+    }
+  }
+}
+
+function renderSinglePassEvaluated(
   project: KinetaProject,
-  frameIndex: number,
-  previewWidth = 640,
-  renderPass: RenderPassMode = 'beauty'
-): { width: number; height: number; rgba: Uint8Array; evaluated: EvaluatedFrame } {
-  const evaluated = evaluateSceneFrame(project, frameIndex);
-  const aspect = evaluated.height / Math.max(1, evaluated.width);
-  const w = Math.max(64, Math.min(1920, previewWidth));
-  const h = Math.max(64, Math.round(w * aspect));
-  const rgba = new Uint8Array(w * h * 4);
-  const zBuffer = new Float32Array(w * h).fill(Infinity);
+  evaluated: EvaluatedFrame,
+  rgba: Uint8Array,
+  zBuffer: Float32Array,
+  w: number,
+  h: number,
+  renderPass: RenderPassMode,
+  opts: HeadlessRenderOptions,
+  includeCaptions: boolean
+): void {
+  const ctx = opts.ctx;
+  zBuffer.fill(Infinity);
 
   if (renderPass !== 'beauty') {
-    const bg: [number, number, number] = renderPass === 'silhouette' ? [0, 0, 0] : [11, 12, 16];
+    const bg: [number, number, number] = renderPass === 'silhouette' ? [0, 0, 0] : [18, 18, 20];
     for (let i = 0; i < rgba.length; i += 4) {
       rgba[i] = bg[0];
       rgba[i + 1] = bg[1];
@@ -1553,14 +2470,13 @@ export function renderHeadlessPreviewRgba(
     mat4LookAt(evaluated.camera.position, evaluated.camera.target)
   );
   const defaultFloorY = project.physics?.floorY ?? -160;
-  const shadowMap = renderPass === 'beauty' ? buildHeadlessShadowMap(evaluated) : null;
+  const shadowMap = renderPass === 'beauty' ? buildHeadlessShadowMap(evaluated, ctx, opts.baseDir) : null;
 
-  // Planar mirror / water reflections pass
   const reflections = evaluated.environment.reflections;
   if (renderPass === 'beauty' && reflections.enabled && reflections.intensity > 0.01) {
     const planeY = reflections.planeY ?? defaultFloorY;
-    const reflBuf = new Uint8Array(w * h * 4);
-    const reflZ = new Float32Array(w * h).fill(Infinity);
+    const reflBuf = ctx ? ctx.reflBuf.fill(0) : new Uint8Array(w * h * 4);
+    const reflZ = ctx ? ctx.reflZ.fill(Infinity) : new Float32Array(w * h).fill(Infinity);
     const reflectedCam: EvaluatedCamera = {
       ...evaluated.camera,
       position: [evaluated.camera.position[0], 2 * planeY - evaluated.camera.position[1], evaluated.camera.position[2]],
@@ -1573,7 +2489,7 @@ export function renderHeadlessPreviewRgba(
     for (const ev of evaluated.layers) {
       if (ev.layer.kind === '3d') {
         if (ev.layer.material.shadingModel === 'water' || ev.layer.meshType === 'plane') continue;
-        rasterizeShaded3DMesh(reflBuf, reflZ, w, h, reflectedCam, rViewProj, evaluated, ev, null, 'beauty');
+        rasterizeShaded3DMesh(reflBuf, reflZ, w, h, reflectedCam, rViewProj, evaluated, ev, null, 'beauty', opts.baseDir);
       } else if (ev.layer.kind === '2.7d') {
         rasterize27DLayer(reflBuf, w, h, rViewProj, ev);
       }
@@ -1597,44 +2513,58 @@ export function renderHeadlessPreviewRgba(
     targetZ: Float32Array,
     ev: EvaluatedLayer
   ): void => {
-    if (ev.layer.kind === '3d') {
-      if (ev.layer.castGroundShadow && renderPass === 'beauty') {
-        draw3DGroundShadowRgba(targetBuf, w, h, viewProj, ev, ev.layer.groundY ?? defaultFloorY);
+    const resolvedKind = ev.kind;
+    if (resolvedKind === '3d') {
+      if ('castGroundShadow' in ev.layer && ev.layer.castGroundShadow && renderPass === 'beauty') {
+        draw3DGroundShadowRgba(targetBuf, w, h, viewProj, ev, ('groundY' in ev.layer ? ev.layer.groundY : undefined) ?? defaultFloorY);
       }
-      rasterizeShaded3DMesh(targetBuf, targetZ, w, h, evaluated.camera, viewProj, evaluated, ev, shadowMap, renderPass);
-      if (ev.evaluatedBones && ev.evaluatedBones.length > 0 && !ev.layer.skinWeights) {
+      rasterizeShaded3DMesh(targetBuf, targetZ, w, h, evaluated.camera, viewProj, evaluated, ev, shadowMap, renderPass, opts.baseDir);
+      if (ev.evaluatedBones && ev.evaluatedBones.length > 0 && !('skinWeights' in ev.layer && ev.layer.skinWeights)) {
         drawSkeletonBonesRgba(targetBuf, w, h, viewProj, ev.evaluatedBones, ev.opacity);
       }
-    } else if (ev.layer.kind === '2.5d') {
+    } else if (resolvedKind === '2.5d') {
       rasterize25DCard(targetBuf, w, h, viewProj, ev);
-    } else if (ev.layer.kind === '2.7d') {
+    } else if (resolvedKind === '2.7d') {
       rasterize27DLayer(targetBuf, w, h, viewProj, ev);
       if (ev.evaluatedBones && ev.evaluatedBones.length > 0) {
         drawSkeletonBonesRgba(targetBuf, w, h, viewProj, ev.evaluatedBones, ev.opacity);
       }
-    } else if (ev.layer.kind === 'particles') {
+    } else if (resolvedKind === 'characterRig') {
+      rasterizeCharacterRigLayer(targetBuf, targetZ, w, h, viewProj, ev);
+    } else if (resolvedKind === 'video') {
+      rasterizeVideoLayer(targetBuf, w, h, viewProj, ev, opts.baseDir);
+    } else if (resolvedKind === 'particles') {
       if (ev.volumeVoxels && ev.volumeVoxels.length > 0) {
         drawVolumeVoxelsRgba(targetBuf, w, h, viewProj, ev.volumeVoxels, ev.opacity);
       } else {
         rasterizeParticlesLayer(targetBuf, w, h, viewProj, ev);
       }
-    } else if (ev.layer.kind === 'volume') {
+    } else if (resolvedKind === 'volume') {
       if (ev.volumeVoxels && ev.volumeVoxels.length > 0) {
         drawVolumeVoxelsRgba(targetBuf, w, h, viewProj, ev.volumeVoxels, ev.opacity);
       }
-    } else if (ev.layer.kind === '2d') {
+    } else if (resolvedKind === '2d') {
       rasterize2DLayer(targetBuf, w, h, viewProj, ev);
     }
   };
 
   for (const ev of evaluated.layers) {
-    const maskCfg = ev.layer.mask;
+    const maskCfg =
+      ev.layer.mask ??
+      ('trackMatte' in ev.layer && ev.layer.trackMatte?.matteLayerId
+        ? {
+            targetLayerId: ev.layer.trackMatte.matteLayerId,
+            mode: ev.layer.trackMatte.mode,
+          }
+        : undefined);
     const maskTarget = maskCfg ? layerById.get(maskCfg.targetLayerId) : undefined;
     if (maskCfg && maskTarget) {
-      const workBuf = new Uint8Array(w * h * 4);
-      const maskBuf = new Uint8Array(w * h * 4);
-      const tempZ1 = new Float32Array(zBuffer);
-      const tempZ2 = new Float32Array(zBuffer);
+      const workBuf = ctx ? ctx.workBuf.fill(0) : new Uint8Array(w * h * 4);
+      const maskBuf = ctx ? ctx.maskBuf.fill(0) : new Uint8Array(w * h * 4);
+      const tempZ1 = ctx ? ctx.tempZ1 : new Float32Array(w * h);
+      const tempZ2 = ctx ? ctx.tempZ2 : new Float32Array(w * h);
+      tempZ1.set(zBuffer);
+      tempZ2.set(zBuffer);
       renderLayerToTarget(workBuf, tempZ1, ev);
       renderLayerToTarget(maskBuf, tempZ2, maskTarget);
       for (let i = 0; i < rgba.length; i += 4) {
@@ -1660,6 +2590,14 @@ export function renderHeadlessPreviewRgba(
   }
 
   if (renderPass === 'beauty') {
+    if (evaluated.environment.ssao?.enabled) {
+      applySsao(rgba, zBuffer, w, h, evaluated.environment.ssao, ctx);
+    }
+
+    if (evaluated.camera.dof?.enabled && evaluated.camera.dof.aperture > 0.01) {
+      applyDepthOfField(rgba, zBuffer, w, h, evaluated.camera.dof, ctx);
+    }
+
     if (evaluated.environment.godRays.enabled && evaluated.environment.godRays.intensity > 0.01) {
       applyHeadlessGodRays(
         rgba,
@@ -1669,40 +2607,118 @@ export function renderHeadlessPreviewRgba(
         h,
         evaluated.environment.sunDirection,
         evaluated.environment.sunColor,
-        evaluated.environment.godRays
+        evaluated.environment.godRays,
+        ctx
       );
     }
 
     if (evaluated.environment.bloom.enabled && evaluated.environment.bloom.intensity > 0.01) {
-      applyHeadlessBloom(rgba, w, h, evaluated.environment.bloom.threshold, evaluated.environment.bloom.intensity);
+      applyHeadlessBloom(rgba, w, h, evaluated.environment.bloom.threshold, evaluated.environment.bloom.intensity, ctx);
     }
 
-    applyHeadlessCinemaPostProcess(rgba, w, h, evaluated.environment.postProcess, frameIndex);
+    applyHeadlessCinemaPostProcess(rgba, w, h, evaluated.environment.postProcess, evaluated.frameIndex, ctx);
 
-    if (evaluated.activeCaption && evaluated.activeCaption.words.length > 0) {
-      const cap = evaluated.activeCaption;
-      const cy = h * cap.positionY;
-      const fontSize = Math.max(12, Math.round(((cap.fontSize * w) / 1280) * 0.72));
-      const phrase = cap.words.map((word) => word.word.toUpperCase()).join(' ');
-      if (cap.style === 'subtitle-rail') {
-        drawFilledRect(rgba, w, h, 0, cy - fontSize * 0.9, w, fontSize * 1.8, [18, 18, 20, 210]);
-      } else if (cap.style === 'editorial-box') {
-        const boxW = Math.min(w - 24, phrase.length * fontSize * 0.75 + 32);
-        drawFilledRect(rgba, w, h, (w - boxW) / 2, cy - fontSize, boxW, fontSize * 2, [24, 27, 32, 235], [245, 245, 240, 60]);
-      }
-      const activeWord = cap.words.find((cw) => cw.active);
-      const mainCol =
-        activeWord?.emphasis === 'alert'
-          ? parseHexRgba(cap.alertColor, 1)
-          : activeWord?.emphasis === 'highlight'
-            ? parseHexRgba(cap.highlightColor, 1)
-            : ([255, 255, 255, 255] as Rgba);
-      drawTtfText(rgba, w, h, phrase, w / 2, cy, fontSize, mainCol, 'center', {
-        strokeColor: cap.style === 'word-pop-stroke' ? [0, 0, 0, 255] : undefined,
-        strokeWidth: 2,
-      });
+    if (includeCaptions) {
+      renderCaptionsOverlay(rgba, w, h, evaluated);
     }
   }
+}
 
+export function renderHeadlessPreviewRgba(
+  project: KinetaProject,
+  frameIndex: number,
+  previewWidth = 640,
+  renderPass: RenderPassMode = 'beauty',
+  opts: HeadlessRenderOptions = {}
+): { width: number; height: number; rgba: Uint8Array; evaluated: EvaluatedFrame } {
+  const evaluated = evaluateSceneFrame(project, frameIndex, {
+    bakedPhysicsTimeline: opts.bakedPhysicsTimeline,
+    audioFeaturesByTrack: opts.audioFeaturesByTrack,
+    sceneIndexOverride: opts.sceneIndexOverride,
+  });
+
+  const aspect = evaluated.height / Math.max(1, evaluated.width);
+  const w = Math.max(64, Math.min(3840, previewWidth));
+  const h = Math.max(64, Math.round(w * aspect));
+  const ctx =
+    opts.ctx && opts.ctx.width === w && opts.ctx.height === h
+      ? opts.ctx
+      : undefined;
+  const rgba = ctx ? ctx.rgba : new Uint8Array(w * h * 4);
+  const zBuffer = ctx ? ctx.zBuffer : new Float32Array(w * h);
+
+  // Scene-to-scene zero-flash transitions when activeTransition is active
+  if (renderPass === 'beauty' && evaluated.activeTransition && !opts.sceneIndexOverride) {
+    const trans = evaluated.activeTransition;
+    const outBuf = ctx ? ctx.transBufA : new Uint8Array(w * h * 4);
+    const inBuf = ctx ? ctx.transBufB : new Uint8Array(w * h * 4);
+    const evalIn = evaluateSceneFrame(project, frameIndex, {
+      bakedPhysicsTimeline: opts.bakedPhysicsTimeline,
+      audioFeaturesByTrack: opts.audioFeaturesByTrack,
+      sceneIndexOverride: trans.incomingSceneIndex,
+    });
+    renderSinglePassEvaluated(project, evaluated, outBuf, zBuffer, w, h, renderPass, opts, false);
+    renderSinglePassEvaluated(project, evalIn, inBuf, zBuffer, w, h, renderPass, opts, false);
+    compositeTransitionFrames(
+      rgba,
+      outBuf,
+      inBuf,
+      w,
+      h,
+      trans.type,
+      trans.easedProgress,
+      trans.direction,
+      frameIndex
+    );
+    renderCaptionsOverlay(rgba, w, h, evaluated);
+    return { width: w, height: h, rgba, evaluated };
+  }
+
+  // Temporal motion blur accumulation when shutterAngle > 0
+  const mb = evaluated.motionBlur;
+  const mbSamples =
+    renderPass === 'beauty' &&
+    !opts.disableMotionBlur &&
+    mb?.enabled &&
+    (mb.samples ?? 4) > 1
+      ? Math.max(2, Math.min(8, Math.round(mb.samples ?? 4)))
+      : 1;
+
+  if (mbSamples > 1) {
+    const shutterFrac = Math.max(0.05, Math.min(1, (mb?.shutterAngle ?? 180) / 360));
+    const accum = ctx ? ctx.motionAccum.fill(0) : new Float32Array(w * h * 3);
+    const subOut = ctx ? ctx.transBufA : new Uint8Array(w * h * 4);
+
+    for (let s = 0; s < mbSamples; s++) {
+      const subOff = -shutterFrac * 0.5 + (s / (mbSamples - 1)) * shutterFrac;
+      const subEval =
+        Math.abs(subOff) < 1e-4
+          ? evaluated
+          : evaluateSceneFrame(project, frameIndex, {
+              subframeOffset: subOff,
+              bakedPhysicsTimeline: opts.bakedPhysicsTimeline,
+              audioFeaturesByTrack: opts.audioFeaturesByTrack,
+              sceneIndexOverride: opts.sceneIndexOverride,
+            });
+      renderSinglePassEvaluated(project, subEval, subOut, zBuffer, w, h, renderPass, opts, false);
+      for (let i = 0, p = 0; i < subOut.length; i += 4, p += 3) {
+        accum[p] += subOut[i];
+        accum[p + 1] += subOut[i + 1];
+        accum[p + 2] += subOut[i + 2];
+      }
+    }
+
+    const invS = 1 / mbSamples;
+    for (let i = 0, p = 0; i < rgba.length; i += 4, p += 3) {
+      rgba[i] = Math.round(accum[p] * invS);
+      rgba[i + 1] = Math.round(accum[p + 1] * invS);
+      rgba[i + 2] = Math.round(accum[p + 2] * invS);
+      rgba[i + 3] = 255;
+    }
+    renderCaptionsOverlay(rgba, w, h, evaluated);
+    return { width: w, height: h, rgba, evaluated };
+  }
+
+  renderSinglePassEvaluated(project, evaluated, rgba, zBuffer, w, h, renderPass, opts, true);
   return { width: w, height: h, rgba, evaluated };
 }

@@ -48,8 +48,14 @@ pub struct KeyframeProperties {
     pub fov: Option<f64>,
     #[serde(rename = "focalDistance")]
     pub focal_distance: Option<f64>,
+    #[serde(rename = "focusDistance")]
+    pub focus_distance: Option<f64>,
     pub aperture: Option<f64>,
     pub target: Option<Vec3>,
+    pub expression: Option<String>,
+    pub pose: Option<String>,
+    #[serde(rename = "mouthOpen")]
+    pub mouth_open: Option<f64>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -85,6 +91,14 @@ pub struct CameraShake {
     pub seed: i64,
 }
 
+#[derive(Debug, Clone, Deserialize, Serialize, Default)]
+pub struct MotionBlurConfig {
+    pub enabled: Option<bool>,
+    #[serde(rename = "shutterAngle")]
+    pub shutter_angle: Option<f64>,
+    pub samples: Option<u32>,
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct CameraRig {
     pub position: Vec3,
@@ -101,6 +115,10 @@ pub struct CameraRig {
     #[serde(rename = "orbitSpeedDegPerSec")]
     pub orbit_speed_deg_per_sec: Option<f64>,
     pub dof: Option<CameraDof>,
+    #[serde(rename = "depthOfField")]
+    pub depth_of_field: Option<CameraDof>,
+    #[serde(rename = "motionBlur")]
+    pub motion_blur: Option<MotionBlurConfig>,
     pub shake: Option<CameraShake>,
     pub keyframes: Option<Vec<LayerKeyframe>>,
 }
@@ -139,16 +157,41 @@ pub struct LightRig {
 pub struct ProceduralTextureConfig {
     #[serde(rename = "type")]
     pub tex_type: String,
-    pub scale: f64,
+    pub scale: Option<f64>,
     pub octaves: Option<u32>,
     #[serde(rename = "colorA")]
-    pub color_a: String,
+    pub color_a: Option<String>,
     #[serde(rename = "colorB")]
-    pub color_b: String,
+    pub color_b: Option<String>,
     #[serde(rename = "bumpStrength")]
     pub bump_strength: Option<f64>,
     pub speed: Option<f64>,
-    pub seed: i64,
+    pub seed: Option<i64>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(untagged)]
+pub enum ProceduralTextureSpec {
+    Preset(String),
+    Config(ProceduralTextureConfig),
+}
+
+impl ProceduralTextureSpec {
+    pub fn as_config(&self) -> ProceduralTextureConfig {
+        match self {
+            ProceduralTextureSpec::Preset(name) => ProceduralTextureConfig {
+                tex_type: name.clone(),
+                scale: Some(0.05),
+                octaves: Some(3),
+                color_a: Some("#262B36".to_string()),
+                color_b: Some("#B0B9C8".to_string()),
+                bump_strength: Some(0.25),
+                speed: Some(0.0),
+                seed: Some(11),
+            },
+            ProceduralTextureSpec::Config(c) => c.clone(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -183,8 +226,12 @@ pub struct Material3D {
     pub subsurface_intensity: Option<f64>,
     pub ior: Option<f64>,
     pub transmission: Option<f64>,
+    #[serde(rename = "albedoMap")]
+    pub albedo_map: Option<String>,
+    #[serde(rename = "bumpStrength")]
+    pub bump_strength: Option<f64>,
     #[serde(rename = "proceduralTexture")]
-    pub procedural_texture: Option<ProceduralTextureConfig>,
+    pub procedural_texture: Option<ProceduralTextureSpec>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -491,6 +538,16 @@ pub struct PostProcessConfig {
     pub color_grade: Option<ColorGradeConfig>,
 }
 
+#[derive(Debug, Clone, Deserialize, Serialize, Default)]
+pub struct SsaoConfig {
+    pub enabled: bool,
+    pub radius: Option<f64>,
+    pub intensity: Option<f64>,
+    pub bias: Option<f64>,
+    pub samples: Option<u32>,
+    pub seed: Option<u32>,
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct EnvironmentConfig {
     #[serde(rename = "skyTopColor")]
@@ -506,6 +563,7 @@ pub struct EnvironmentConfig {
     #[serde(rename = "godRays")]
     pub god_rays: Option<GodRaysConfig>,
     pub reflections: Option<ReflectionsConfig>,
+    pub ssao: Option<SsaoConfig>,
     #[serde(rename = "postProcess")]
     pub post_process: Option<PostProcessConfig>,
 }
@@ -558,6 +616,8 @@ pub struct AudioTrack {
     #[serde(rename = "duckDb")]
     pub duck_db: Option<f64>,
     pub reverb: Option<f64>,
+    #[serde(rename = "masterPreset")]
+    pub master_preset: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -584,9 +644,46 @@ pub struct TimeRemapConfig {
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct SceneTransitionConfig {
+    #[serde(rename = "type")]
+    pub transition_type: String,
+    #[serde(rename = "durationSeconds")]
+    pub duration_seconds: Option<f64>,
+    #[serde(rename = "durationSec")]
+    pub duration_sec: Option<f64>,
+    pub direction: Option<String>,
+    pub easing: Option<EasingSpec>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, Default)]
+pub struct CharacterRigPalette {
+    pub skin: Option<String>,
+    pub hair: Option<String>,
+    pub outfit: Option<String>,
+    pub accent: Option<String>,
+    pub ink: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, Default)]
+pub struct VideoChromaKeyConfig {
+    pub enabled: Option<bool>,
+    pub color: Option<String>,
+    pub similarity: Option<f64>,
+    pub smoothness: Option<f64>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, Default)]
+pub struct VideoTrackMatteConfig {
+    pub mode: String,
+    #[serde(rename = "matteLayerId")]
+    pub matte_layer_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct Layer {
     pub id: String,
     pub name: String,
+    #[serde(default, alias = "type")]
     pub kind: String,
     #[serde(rename = "parentId")]
     pub parent_id: Option<String>,
@@ -686,6 +783,35 @@ pub struct Layer {
     pub gravity_scale: Option<f64>,
     pub wind: Option<Vec3>,
     pub seed: Option<u32>,
+    // v2.0 characterRig & video fields
+    pub style: Option<String>,
+    pub palette: Option<CharacterRigPalette>,
+    pub expression: Option<String>,
+    pub pose: Option<String>,
+    pub accessories: Option<Vec<String>>,
+    #[serde(rename = "autoBlink")]
+    pub auto_blink: Option<bool>,
+    #[serde(rename = "lipSyncTrackId")]
+    pub lip_sync_track_id: Option<String>,
+    #[serde(rename = "mouthOpen")]
+    pub mouth_open: Option<f64>,
+    #[serde(rename = "squashStretch")]
+    pub squash_stretch: Option<serde_json::Value>,
+    pub src: Option<String>,
+    #[serde(rename = "trimStart")]
+    pub trim_start: Option<f64>,
+    #[serde(rename = "trimEnd")]
+    pub trim_end: Option<f64>,
+    #[serde(rename = "playbackRate")]
+    pub playback_rate: Option<f64>,
+    #[serde(rename = "loop")]
+    pub loop_clip: Option<bool>,
+    #[serde(rename = "chromaKey")]
+    pub chroma_key: Option<VideoChromaKeyConfig>,
+    #[serde(rename = "trackMatte")]
+    pub track_matte: Option<VideoTrackMatteConfig>,
+    #[serde(rename = "renderAs3DQuad")]
+    pub render_as_3d_quad: Option<bool>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -703,6 +829,8 @@ pub struct Scene {
     pub lights: Option<Vec<LightRig>>,
     #[serde(rename = "timeRemap")]
     pub time_remap: Option<TimeRemapConfig>,
+    #[serde(rename = "transitionOut")]
+    pub transition_out: Option<SceneTransitionConfig>,
     pub layers: Vec<Layer>,
 }
 
@@ -715,6 +843,10 @@ pub struct CanvasConfig {
     pub duration_seconds: f64,
     #[serde(rename = "backgroundColor")]
     pub background_color: String,
+    #[serde(rename = "shutterAngle")]
+    pub shutter_angle: Option<f64>,
+    #[serde(rename = "motionBlurSamples")]
+    pub motion_blur_samples: Option<u32>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -733,6 +865,12 @@ pub struct KinetaProject {
     pub camera: CameraRig,
     pub lights: Vec<LightRig>,
     pub environment: Option<EnvironmentConfig>,
+    #[serde(rename = "depthOfField")]
+    pub depth_of_field: Option<CameraDof>,
+    #[serde(rename = "motionBlur")]
+    pub motion_blur: Option<MotionBlurConfig>,
+    #[serde(rename = "audioMasterPreset")]
+    pub audio_master_preset: Option<String>,
     pub physics: Option<PhysicsWorldConfig>,
     pub audio: Option<Vec<AudioTrack>>,
     #[serde(rename = "audioTracks")]
@@ -753,6 +891,18 @@ pub struct EvaluatedBoneState {
 }
 
 #[derive(Debug, Clone)]
+pub struct EvaluatedCharacterState {
+    pub style: String,
+    pub expression: String,
+    pub pose: String,
+    pub blink_amount: f64,
+    pub mouth_viseme: String,
+    pub mouth_open: f64,
+    pub squash_scale: Vec3,
+    pub accessories: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
 pub struct EvaluatedLayerState {
     pub id: String,
     pub kind: String,
@@ -768,8 +918,18 @@ pub struct EvaluatedLayerState {
     pub morph_progress: f64,
     pub emissive_override: Option<f64>,
     pub evaluated_bones: Vec<EvaluatedBoneState>,
+    pub character_state: Option<EvaluatedCharacterState>,
+    pub video_source_time_sec: Option<f64>,
     pub camera_distance: f64,
     pub layer: Layer,
+}
+
+#[derive(Debug, Clone)]
+pub struct EvaluatedCaptionWord {
+    pub word: String,
+    pub active: bool,
+    pub pop_scale: f64,
+    pub emphasis: String,
 }
 
 #[derive(Debug, Clone)]
@@ -777,6 +937,9 @@ pub struct EvaluatedCaptionLine {
     pub style: String,
     pub text: String,
     pub color: String,
+    pub highlight_color: String,
+    pub alert_color: String,
+    pub words: Vec<EvaluatedCaptionWord>,
     pub position_y: f64,
     pub font_size: f64,
 }
@@ -791,7 +954,18 @@ pub struct EvaluatedEnvironmentState {
     pub bloom: BloomConfig,
     pub god_rays: GodRaysConfig,
     pub reflections: ReflectionsConfig,
+    pub ssao: SsaoConfig,
     pub post_process: PostProcessConfig,
+}
+
+#[derive(Debug, Clone)]
+pub struct EvaluatedTransitionState {
+    pub transition_type: String,
+    pub progress: f64,
+    pub eased_progress: f64,
+    pub direction: String,
+    pub outgoing_scene_index: usize,
+    pub incoming_scene_index: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -806,6 +980,9 @@ pub struct EvaluatedFrameState {
     pub camera_pos: Vec3,
     pub camera_target: Vec3,
     pub camera_fov: f64,
+    pub dof: Option<CameraDof>,
+    pub motion_blur: Option<MotionBlurConfig>,
+    pub active_transition: Option<EvaluatedTransitionState>,
     pub layers: Vec<EvaluatedLayerState>,
     pub lights: Vec<LightRig>,
     pub active_caption: Option<EvaluatedCaptionLine>,
@@ -849,7 +1026,7 @@ pub fn validate_project(project: &KinetaProject) -> Vec<String> {
             }
             if !matches!(
                 layer.kind.as_str(),
-                "2d" | "2.5d" | "2.7d" | "3d" | "particles" | "volume"
+                "2d" | "2.5d" | "2.7d" | "3d" | "particles" | "volume" | "characterRig" | "video"
             ) {
                 errors.push(format!(
                     "scenes[{}].layers[{}].kind: unsupported kind \"{}\"",
@@ -2115,6 +2292,121 @@ fn evaluate_skeleton_bones(
         .collect()
 }
 
+fn interpolate_discrete_string(
+    keyframes: Option<&Vec<LayerKeyframe>>,
+    time_sec: f64,
+    fallback: &str,
+    pick: impl Fn(&KeyframeProperties) -> Option<&str>,
+) -> String {
+    let Some(kfs) = keyframes else {
+        return fallback.to_string();
+    };
+    let mut relevant: Vec<(f64, &str)> = kfs
+        .iter()
+        .filter_map(|k| pick(&k.properties).map(|v| (k.time_sec, v)))
+        .collect();
+    relevant.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let mut active = fallback.to_string();
+    for (t, val) in relevant {
+        if time_sec >= t {
+            active = val.to_string();
+        }
+    }
+    active
+}
+
+fn evaluate_character_rig_state(
+    layer: &Layer,
+    local_time_sec: f64,
+    time_sec: f64,
+    vy: f64,
+) -> EvaluatedCharacterState {
+    let kfs = layer.keyframes.as_ref();
+    let expression = interpolate_discrete_string(
+        kfs,
+        time_sec,
+        layer.expression.as_deref().unwrap_or("neutral"),
+        |p| p.expression.as_deref(),
+    );
+    let pose = interpolate_discrete_string(
+        kfs,
+        time_sec,
+        layer.pose.as_deref().unwrap_or("idle"),
+        |p| p.pose.as_deref(),
+    );
+
+    let first_byte = layer.id.bytes().next().unwrap_or(0) as u32;
+    let seed = layer.seed.unwrap_or(1337) ^ first_byte;
+    let blink_amount = if layer.auto_blink != Some(false) {
+        let cycle_sec = 3.4 + ((seed % 13) as f64 / 13.0) * 1.3;
+        let phase = (local_time_sec + (seed % 100) as f64 * 0.03).rem_euclid(cycle_sec);
+        let blink_dur = 0.14;
+        if phase >= cycle_sec - blink_dur {
+            let u = (phase - (cycle_sec - blink_dur)) / blink_dur;
+            (u * std::f64::consts::PI).sin().clamp(0.0, 1.0)
+        } else {
+            0.0
+        }
+    } else {
+        0.0
+    };
+
+    let mouth_open = interpolate_f64(
+        kfs,
+        time_sec,
+        layer.mouth_open.unwrap_or(0.0),
+        |p| p.mouth_open,
+    )
+    .clamp(0.0, 1.0);
+    let mouth_viseme = if mouth_open < 0.12 {
+        "closed"
+    } else if mouth_open > 0.55 {
+        "ah"
+    } else {
+        "oh"
+    }
+    .to_string();
+
+    let squash_mult = match layer.squash_stretch.as_ref() {
+        Some(serde_json::Value::Bool(false)) => 0.0,
+        Some(serde_json::Value::Number(n)) => n.as_f64().unwrap_or(0.24),
+        _ => 0.24,
+    };
+    let stretch_delta = ((vy.abs() / 900.0) * squash_mult).clamp(-0.22, 0.28);
+    let sy = 1.0 + stretch_delta;
+    let sx = 1.0 / sy.max(0.1).sqrt();
+
+    EvaluatedCharacterState {
+        style: layer
+            .style
+            .clone()
+            .unwrap_or_else(|| "2.7d-toon".to_string()),
+        expression,
+        pose,
+        blink_amount,
+        mouth_viseme,
+        mouth_open,
+        squash_scale: [sx, sy, sx],
+        accessories: layer.accessories.clone().unwrap_or_default(),
+    }
+}
+
+fn evaluate_video_source_time(layer: &Layer, local_time_sec: f64) -> f64 {
+    let rate = layer.playback_rate.unwrap_or(1.0).max(0.05);
+    let trim_start = layer.trim_start.unwrap_or(0.0).max(0.0);
+    let raw_elapsed = local_time_sec.max(0.0) * rate;
+    if let Some(trim_end) = layer.trim_end {
+        if trim_end > trim_start {
+            let span = trim_end - trim_start;
+            if layer.loop_clip == Some(true) {
+                return trim_start + (raw_elapsed % span);
+            }
+            return (trim_start + raw_elapsed).min(trim_end);
+        }
+    }
+    trim_start + raw_elapsed
+}
+
 pub fn evaluate_frame(project: &KinetaProject, frame_index: u32) -> EvaluatedFrameState {
     let timeline = prebake_physics_timeline(project, frame_index + 1);
     let physics_map = timeline.get(frame_index as usize);
@@ -2126,13 +2418,28 @@ pub fn evaluate_frame_with_physics(
     frame_index: u32,
     prebaked_physics: Option<&HashMap<String, (Vec3, Vec3)>>,
 ) -> EvaluatedFrameState {
+    evaluate_frame_with_options(project, frame_index, prebaked_physics, 0.0, None)
+}
+
+pub fn evaluate_frame_with_options(
+    project: &KinetaProject,
+    frame_index: u32,
+    prebaked_physics: Option<&HashMap<String, (Vec3, Vec3)>>,
+    subframe_offset: f64,
+    scene_index_override: Option<usize>,
+) -> EvaluatedFrameState {
     let fps = project.canvas.fps.max(1.0);
-    let wall_time_sec = (frame_index as f64) / fps;
-    let scene = project
-        .scenes
-        .iter()
-        .find(|s| wall_time_sec >= s.start_sec && wall_time_sec <= s.end_sec)
-        .unwrap_or(&project.scenes[0]);
+    let wall_time_sec = (((frame_index as f64) + subframe_offset) / fps).max(0.0);
+    let scene_idx = scene_index_override
+        .filter(|&i| i < project.scenes.len())
+        .unwrap_or_else(|| {
+            project
+                .scenes
+                .iter()
+                .position(|s| wall_time_sec >= s.start_sec && wall_time_sec <= s.end_sec)
+                .unwrap_or(0)
+        });
+    let scene = &project.scenes[scene_idx];
     let time_sec = remap_scene_time(scene, wall_time_sec);
 
     let background_color = scene
@@ -2183,6 +2490,7 @@ pub fn evaluate_frame_with_physics(
                 intensity: 0.4,
                 roughness: Some(0.15),
             }),
+        ssao: env_cfg.and_then(|e| e.ssao.clone()).unwrap_or_default(),
         post_process: env_cfg
             .and_then(|e| e.post_process.clone())
             .unwrap_or_default(),
@@ -2205,6 +2513,8 @@ pub fn evaluate_frame_with_physics(
         morph_progress: f64,
         emissive_override: Option<f64>,
         evaluated_bones: Vec<EvaluatedBoneState>,
+        character_state: Option<EvaluatedCharacterState>,
+        video_source_time_sec: Option<f64>,
     }
 
     let mut local_map: HashMap<String, LocalEval> = HashMap::new();
@@ -2213,6 +2523,12 @@ pub fn evaluate_frame_with_physics(
             layer.visible != Some(false) && time_sec >= layer.start_sec && time_sec <= layer.end_sec;
         let kfs = layer.keyframes.as_ref();
         let mut position = interpolate_vec3(kfs, time_sec, layer.transform.position, |p| p.position);
+        let prev_pos = interpolate_vec3(
+            kfs,
+            (time_sec - 1.0 / fps).max(layer.start_sec),
+            layer.transform.position,
+            |p| p.position,
+        );
         let mut rotation = interpolate_vec3(kfs, time_sec, layer.transform.rotation, |p| p.rotation);
         let scale = interpolate_vec3(kfs, time_sec, layer.transform.scale, |p| p.scale);
         let opacity = interpolate_f64(kfs, time_sec, layer.opacity.unwrap_or(1.0), |p| p.opacity)
@@ -2255,13 +2571,25 @@ pub fn evaluate_frame_with_physics(
             None
         };
 
+        let vy = (position[1] - prev_pos[1]) * fps;
         if let Some((phys_pos, phys_rot)) = physics_map.get(&layer.id) {
             position = *phys_pos;
             rotation = *phys_rot;
         }
 
+        let local_time_sec = time_sec - layer.start_sec;
         let evaluated_bones =
-            evaluate_skeleton_bones(layer.skeleton.as_ref(), time_sec - layer.start_sec);
+            evaluate_skeleton_bones(layer.skeleton.as_ref(), local_time_sec);
+        let character_state = if layer.kind == "characterRig" {
+            Some(evaluate_character_rig_state(layer, local_time_sec, time_sec, vy))
+        } else {
+            None
+        };
+        let video_source_time_sec = if layer.kind == "video" {
+            Some(evaluate_video_source_time(layer, local_time_sec))
+        } else {
+            None
+        };
 
         local_map.insert(
             layer.id.clone(),
@@ -2279,6 +2607,8 @@ pub fn evaluate_frame_with_physics(
                 morph_progress,
                 emissive_override,
                 evaluated_bones,
+                character_state,
+                video_source_time_sec,
             },
         );
     }
@@ -2376,6 +2706,69 @@ pub fn evaluate_frame_with_physics(
         }
     }
 
+    let base_dof = cam_rig
+        .dof
+        .clone()
+        .or_else(|| cam_rig.depth_of_field.clone())
+        .or_else(|| project.depth_of_field.clone())
+        .map(|mut d| {
+            let kfs = cam_rig.keyframes.as_ref();
+            d.focal_distance = interpolate_f64(kfs, time_sec, d.focal_distance, |p| {
+                p.focus_distance.or(p.focal_distance)
+            });
+            d.aperture = interpolate_f64(kfs, time_sec, d.aperture, |p| p.aperture);
+            d
+        });
+
+    let motion_blur = cam_rig
+        .motion_blur
+        .clone()
+        .or_else(|| project.motion_blur.clone())
+        .or_else(|| {
+            project.canvas.shutter_angle.and_then(|ang| {
+                if ang > 0.0 {
+                    Some(MotionBlurConfig {
+                        enabled: Some(true),
+                        shutter_angle: Some(ang),
+                        samples: project.canvas.motion_blur_samples.or(Some(4)),
+                    })
+                } else {
+                    None
+                }
+            })
+        });
+
+    let active_transition = scene.transition_out.as_ref().and_then(|t_out| {
+        if t_out.transition_type == "cut" || scene_idx + 1 >= project.scenes.len() {
+            return None;
+        }
+        let dur = t_out
+            .duration_seconds
+            .or(t_out.duration_sec)
+            .unwrap_or(0.35)
+            .max(0.05);
+        let trans_start = scene.end_sec - dur;
+        if wall_time_sec >= trans_start && wall_time_sec <= scene.end_sec {
+            let progress = ((wall_time_sec - trans_start) / dur).clamp(0.0, 1.0);
+            let default_ease = EasingSpec::Preset("easeInOutCubic".to_string());
+            let eased_progress = evaluate_easing(
+                progress,
+                t_out.easing.as_ref().or(Some(&default_ease)),
+                dur,
+            );
+            Some(EvaluatedTransitionState {
+                transition_type: t_out.transition_type.clone(),
+                progress,
+                eased_progress,
+                direction: t_out.direction.clone().unwrap_or_else(|| "left".to_string()),
+                outgoing_scene_index: scene_idx,
+                incoming_scene_index: scene_idx + 1,
+            })
+        } else {
+            None
+        }
+    });
+
     let mut active_layers: Vec<EvaluatedLayerState> = pre_layers
         .into_iter()
         .map(|(entry, position, rotation, scale, world_matrix)| {
@@ -2398,6 +2791,8 @@ pub fn evaluate_frame_with_physics(
                 morph_progress: entry.morph_progress,
                 emissive_override: entry.emissive_override,
                 evaluated_bones: entry.evaluated_bones.clone(),
+                character_state: entry.character_state.clone(),
+                video_source_time_sec: entry.video_source_time_sec,
                 camera_distance: dist,
                 layer: entry.layer.clone(),
             }
@@ -2412,41 +2807,70 @@ pub fn evaluate_frame_with_physics(
         .and_then(|c| c.word_timeline.as_ref())
         .or(project.word_timeline.as_ref());
 
-    let active_caption = timeline_opt.and_then(|words| {
-        let idx = words
-            .iter()
-            .position(|w| time_sec >= w.start_sec && time_sec <= w.end_sec)?;
-        let start = (idx / 2) * 2;
-        let end = (start + 2).min(words.len());
-        let phrase = words[start..end]
-            .iter()
-            .map(|w| w.word.to_uppercase())
-            .collect::<Vec<_>>()
-            .join(" ");
-        let cap_cfg = project.captions.as_ref();
-        let style = cap_cfg
-            .map(|c| c.style.clone())
-            .unwrap_or_else(|| "word-pop-stroke".to_string());
-        let emphasis = words[idx].emphasis.as_deref().unwrap_or("normal");
-        let color = if emphasis == "alert" {
-            cap_cfg
-                .and_then(|c| c.alert_color.clone())
-                .unwrap_or_else(|| "#F59E0B".to_string())
-        } else if emphasis == "highlight" {
-            cap_cfg
+    let active_caption = if project.captions.as_ref().and_then(|c| c.enabled) == Some(false) {
+        None
+    } else {
+        timeline_opt.and_then(|words| {
+            let idx = words
+                .iter()
+                .position(|w| time_sec >= w.start_sec && time_sec <= w.end_sec)?;
+            let start = (idx / 2) * 2;
+            let end = (start + 2).min(words.len());
+            let phrase = words[start..end]
+                .iter()
+                .map(|w| w.word.to_uppercase())
+                .collect::<Vec<_>>()
+                .join(" ");
+            let cap_cfg = project.captions.as_ref();
+            let style = cap_cfg
+                .map(|c| c.style.clone())
+                .unwrap_or_else(|| "word-pop-stroke".to_string());
+            let highlight_color = cap_cfg
                 .and_then(|c| c.highlight_color.clone())
-                .unwrap_or_else(|| "#E2E4E9".to_string())
-        } else {
-            "#FFFFFF".to_string()
-        };
-        Some(EvaluatedCaptionLine {
-            style,
-            text: phrase,
-            color,
-            position_y: cap_cfg.and_then(|c| c.position_y).unwrap_or(0.84),
-            font_size: cap_cfg.and_then(|c| c.font_size).unwrap_or(46.0),
+                .unwrap_or_else(|| "#E2E4E9".to_string());
+            let alert_color = cap_cfg
+                .and_then(|c| c.alert_color.clone())
+                .unwrap_or_else(|| "#F59E0B".to_string());
+            let emphasis = words[idx].emphasis.as_deref().unwrap_or("normal");
+            let color = if emphasis == "alert" {
+                alert_color.clone()
+            } else if emphasis == "highlight" {
+                highlight_color.clone()
+            } else {
+                "#FFFFFF".to_string()
+            };
+            let back_out = EasingSpec::Preset("back.out".to_string());
+            let eval_words = words[start..end]
+                .iter()
+                .map(|w| {
+                    let is_active = time_sec >= w.start_sec && time_sec <= w.end_sec;
+                    let pop_scale = if is_active {
+                        let p = ((time_sec - w.start_sec) / 0.16).clamp(0.0, 1.0);
+                        let eased = evaluate_easing(p, Some(&back_out), 0.16);
+                        0.88 + 0.28 * eased
+                    } else {
+                        1.0
+                    };
+                    EvaluatedCaptionWord {
+                        word: w.word.clone(),
+                        active: is_active,
+                        pop_scale,
+                        emphasis: w.emphasis.clone().unwrap_or_else(|| "normal".to_string()),
+                    }
+                })
+                .collect();
+            Some(EvaluatedCaptionLine {
+                style,
+                text: phrase,
+                color,
+                highlight_color,
+                alert_color,
+                words: eval_words,
+                position_y: cap_cfg.and_then(|c| c.position_y).unwrap_or(0.84),
+                font_size: cap_cfg.and_then(|c| c.font_size).unwrap_or(46.0),
+            })
         })
-    });
+    };
 
     EvaluatedFrameState {
         frame_index,
@@ -2459,6 +2883,9 @@ pub fn evaluate_frame_with_physics(
         camera_pos,
         camera_target,
         camera_fov,
+        dof: base_dof,
+        motion_blur,
+        active_transition,
         layers: active_layers,
         lights: scene.lights.clone().unwrap_or_else(|| project.lights.clone()),
         active_caption,

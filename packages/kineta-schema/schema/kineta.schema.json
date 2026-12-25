@@ -40,6 +40,10 @@
       "minItems": 1,
       "items": { "$ref": "#/$defs/lightRig" }
     },
+    "audioMasterPreset": {
+      "type": "string",
+      "enum": ["none", "shorts-punchy", "podcast-clean", "cinema-warm"]
+    },
     "audio": {
       "type": "array",
       "items": { "$ref": "#/$defs/audioTrack" }
@@ -261,6 +265,7 @@
         "duckUnderTrackId": { "type": "string" },
         "duckDb": { "type": "number", "minimum": -40, "maximum": 0 },
         "reverb": { "type": "number", "minimum": 0, "maximum": 1 },
+        "masterPreset": { "type": "string", "enum": ["none", "shorts-punchy", "podcast-clean", "cinema-warm"] },
         "markers": {
           "type": "array",
           "items": {
@@ -290,9 +295,10 @@
       "type": "object",
       "required": ["source", "targetLayerId", "property", "strength"],
       "properties": {
-        "source": { "type": "string", "enum": ["beat", "wordPop"] },
+        "source": { "type": "string", "enum": ["beat", "wordPop", "audioRms"] },
+        "trackId": { "type": "string" },
         "targetLayerId": { "type": "string" },
-        "property": { "type": "string", "enum": ["scale", "opacity", "emissiveIntensity", "cameraShake"] },
+        "property": { "type": "string", "enum": ["scale", "scaleY", "opacity", "emissiveIntensity", "cameraShake", "mouthOpen"] },
         "strength": { "type": "number" },
         "decaySec": { "type": "number", "exclusiveMinimum": 0 }
       }
@@ -360,6 +366,18 @@
             "roughness": { "type": "number", "minimum": 0, "maximum": 1 }
           }
         },
+        "ssao": {
+          "type": "object",
+          "required": ["enabled"],
+          "properties": {
+            "enabled": { "type": "boolean" },
+            "radius": { "type": "number", "exclusiveMinimum": 0 },
+            "intensity": { "type": "number", "minimum": 0, "maximum": 3 },
+            "bias": { "type": "number", "minimum": 0 },
+            "samples": { "type": "integer", "minimum": 4, "maximum": 32 },
+            "seed": { "type": "integer" }
+          }
+        },
         "postProcess": {
           "type": "object",
           "properties": {
@@ -405,19 +423,29 @@
         "subsurfaceIntensity": { "type": "number", "minimum": 0, "maximum": 2 },
         "ior": { "type": "number", "minimum": 1, "maximum": 3 },
         "transmission": { "type": "number", "minimum": 0, "maximum": 1 },
+        "albedoMap": { "type": "string" },
+        "bumpStrength": { "type": "number", "minimum": 0, "maximum": 2 },
         "proceduralTexture": {
-          "type": "object",
-          "required": ["type", "scale", "colorA", "colorB", "seed"],
-          "properties": {
-            "type": { "type": "string", "enum": ["perlin", "worley", "wood", "marble", "brick", "waterRipple", "grid"] },
-            "scale": { "type": "number", "exclusiveMinimum": 0 },
-            "octaves": { "type": "integer", "minimum": 1, "maximum": 8 },
-            "colorA": { "type": "string" },
-            "colorB": { "type": "string" },
-            "bumpStrength": { "type": "number", "minimum": 0, "maximum": 2 },
-            "speed": { "type": "number" },
-            "seed": { "type": "integer" }
-          }
+          "oneOf": [
+            {
+              "type": "string",
+              "enum": ["perlin", "worley", "wood", "marble", "brick", "waterRipple", "grid", "parchment", "concrete", "fabric", "brushedMetal", "grass"]
+            },
+            {
+              "type": "object",
+              "required": ["type"],
+              "properties": {
+                "type": { "type": "string", "enum": ["perlin", "worley", "wood", "marble", "brick", "waterRipple", "grid", "parchment", "concrete", "fabric", "brushedMetal", "grass"] },
+                "scale": { "type": "number", "exclusiveMinimum": 0 },
+                "octaves": { "type": "integer", "minimum": 1, "maximum": 8 },
+                "colorA": { "type": "string" },
+                "colorB": { "type": "string" },
+                "bumpStrength": { "type": "number", "minimum": 0, "maximum": 2 },
+                "speed": { "type": "number" },
+                "seed": { "type": "integer" }
+              }
+            }
+          ]
         }
       }
     },
@@ -459,11 +487,12 @@
     },
     "layer": {
       "type": "object",
-      "required": ["id", "name", "kind", "startSec", "endSec", "transform"],
+      "required": ["id", "name", "startSec", "endSec", "transform"],
       "properties": {
         "id": { "type": "string", "minLength": 1 },
         "name": { "type": "string" },
-        "kind": { "type": "string", "enum": ["2d", "2.5d", "2.7d", "3d", "particles", "volume"] },
+        "kind": { "type": "string", "enum": ["2d", "2.5d", "2.7d", "3d", "particles", "volume", "characterRig", "video"] },
+        "type": { "type": "string", "enum": ["2d", "2.5d", "2.7d", "3d", "particles", "volume", "characterRig", "video"] },
         "parentId": { "type": "string", "minLength": 1 },
         "mask": {
           "type": "object",
@@ -599,6 +628,17 @@
                 }
               }
             }
+          }
+        },
+        "transitionOut": {
+          "type": "object",
+          "required": ["type"],
+          "properties": {
+            "type": { "type": "string", "enum": ["cut", "crossDissolve", "whipPan", "zoomThrough", "lumaWipe", "flashCut", "glitchCut"] },
+            "durationSeconds": { "type": "number", "minimum": 0 },
+            "durationSec": { "type": "number", "minimum": 0 },
+            "direction": { "type": "string", "enum": ["left", "right", "up", "down"] },
+            "easing": { "$ref": "#/$defs/easing" }
           }
         },
         "layers": {

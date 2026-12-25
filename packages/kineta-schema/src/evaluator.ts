@@ -1,4 +1,6 @@
 import {
+  type BakedPhysicsTimeline,
+  lookupBakedPhysicsFrame,
   mulberry32,
   sampleFluidVolumeVoxels,
   simulateFluidUpToFrame,
@@ -7,14 +9,19 @@ import {
 import { evaluateEasing } from './easing';
 import type {
   CameraRig,
+  CharacterRigExpression,
+  CharacterRigLayer,
+  CharacterRigPose,
   EvaluatedBoneState,
   EvaluatedCamera,
   EvaluatedCaptionState,
+  EvaluatedCharacterRigState,
   EvaluatedEnvironment,
   EvaluatedFrame,
   EvaluatedGlyphState,
   EvaluatedLayer,
   EvaluatedParticle,
+  EvaluatedTransitionState,
   EvaluatedVolumeVoxel,
   KeyframePropertyMap,
   KinetaLayer,
@@ -25,9 +32,24 @@ import type {
   SkeletonBoneConfig,
   SkeletonConfig,
   Vec3,
+  VideoLayer,
+  VisemeType,
   VolumeLayer,
   WordTimelineItem,
 } from './types';
+
+export interface AudioFrameFeatures {
+  rmsByFrame?: number[];
+  zcrByFrame?: number[];
+}
+
+export interface EvaluateSceneOptions {
+  subframeOffset?: number;
+  sceneIndexOverride?: number;
+  audioFeaturesByTrack?: Record<string, AudioFrameFeatures>;
+  prebakedPhysicsSnapshot?: ReturnType<typeof simulatePhysicsUpToFrame>;
+  bakedPhysicsTimeline?: BakedPhysicsTimeline;
+}
 
 function mat4LocalFromTRS(pos: Vec3, rotDeg: Vec3, scale: Vec3): number[] {
   const rx = (rotDeg[0] * Math.PI) / 180;
@@ -254,6 +276,28 @@ function interpolateProperty<K extends keyof KeyframePropertyMap>(
   }
 
   return fallback;
+}
+
+function interpolateDiscreteProperty<K extends keyof KeyframePropertyMap>(
+  keyframes: LayerKeyframe[] | undefined,
+  timeSec: number,
+  prop: K,
+  fallback: NonNullable<KeyframePropertyMap[K]>
+): NonNullable<KeyframePropertyMap[K]> {
+  if (!keyframes || keyframes.length === 0) return fallback;
+  const relevant = keyframes
+    .filter((kf) => kf.properties[prop] !== undefined)
+    .sort((a, b) => a.timeSec - b.timeSec);
+  if (relevant.length === 0) return fallback;
+  let picked = relevant[0].properties[prop] as NonNullable<KeyframePropertyMap[K]>;
+  for (const kf of relevant) {
+    if (timeSec >= kf.timeSec) {
+      picked = kf.properties[prop] as NonNullable<KeyframePropertyMap[K]>;
+    } else {
+      break;
+    }
+  }
+  return picked;
 }
 
 /**
@@ -495,11 +539,135 @@ function evaluateWordPopPulse(
   return Math.min(1.5, best);
 }
 
+function evaluateAudioRms(
+  audioFeaturesByTrack: Record<string, AudioFrameFeatures> | undefined,
+  trackId: string | undefined,
+  frameIndex: number
+): { rms: number; zcr: number } {
+  if (!audioFeaturesByTrack) return { rms: 0, zcr: 0 };
+  const target =
+    (trackId ? audioFeaturesByTrack[trackId] : undefined) ??
+    Object.values(audioFeaturesByTrack)[0];
+  if (!target?.rmsByFrame || target.rmsByFrame.length === 0) return { rms: 0, zcr: 0 };
+  const idx = Math.max(0, Math.min(target.rmsByFrame.length - 1, Math.floor(frameIndex)));
+  return {
+    rms: Math.max(0, Math.min(1, target.rmsByFrame[idx] ?? 0)),
+    zcr: Math.max(0, Math.min(1, target.zcrByFrame?.[idx] ?? 0)),
+  };
+}
+
+function evaluateCharacterRig(
+  layer: CharacterRigLayer,
+  localTimeSec: number,
+  timeSec: number,
+  clampedFrame: number,
+  vy: number,
+  audioFeaturesByTrack: Record<string, AudioFrameFeatures> | undefined,
+  reactiveMouthBoost: number
+): EvaluatedCharacterRigState {
+  const seed = (layer.seed ?? 1337) ^ fnv1aHash64Hex(layer.id).charCodeAt(0);
+  const expression = interpolateDiscreteProperty(
+    layer.keyframes,
+    timeSec,
+    'expression',
+    (layer.expression ?? 'neutral') as CharacterRigExpression
+  );
+  const pose = interpolateDiscreteProperty(
+    layer.keyframes,
+    timeSec,
+    'pose',
+    (layer.pose ?? 'idle') as CharacterRigPose
+  );
+
+  let blinkAmount = 0;
+  if (layer.autoBlink !== false) {
+    const cycleSec = 3.4 + ((Math.abs(seed) % 13) / 13) * 1.3;
+    const phase = (localTimeSec + (Math.abs(seed) % 100) * 0.03) % cycleSec;
+    const blinkDur = 0.14;
+    if (phase >= cycleSec - blinkDur) {
+      const u = (phase - (cycleSec - blinkDur)) / blinkDur;
+      blinkAmount = Math.sin(u * Math.PI);
+    }
+  }
+
+  let mouthOpen = interpolateProperty(
+    layer.keyframes,
+    timeSec,
+    'mouthOpen',
+    layer.mouthOpen ?? 0,
+    lerp
+  );
+  let mouthViseme: VisemeType = 'closed';
+  if (layer.lipSyncTrackId) {
+    const { rms, zcr } = evaluateAudioRms(audioFeaturesByTrack, layer.lipSyncTrackId, clampedFrame);
+    const driven = Math.min(1, Math.max(0, rms * 2.6));
+    mouthOpen = Math.max(mouthOpen, driven);
+    if (mouthOpen < 0.12) {
+      mouthViseme = 'closed';
+    } else if (zcr > 0.24) {
+      mouthViseme = 'ee';
+    } else if (mouthOpen > 0.56) {
+      mouthViseme = 'ah';
+    } else {
+      mouthViseme = 'oh';
+    }
+  } else {
+    mouthOpen = Math.min(1, Math.max(0, mouthOpen + reactiveMouthBoost));
+    mouthViseme = mouthOpen < 0.12 ? 'closed' : mouthOpen > 0.55 ? 'ah' : 'oh';
+  }
+
+  const squashMult =
+    layer.squashStretch === false
+      ? 0
+      : typeof layer.squashStretch === 'number'
+      ? layer.squashStretch
+      : 0.24;
+  const stretchDelta = Math.max(-0.22, Math.min(0.28, (Math.abs(vy) / 900) * squashMult));
+  const sy = 1 + stretchDelta;
+  const sx = 1 / Math.sqrt(sy);
+  const sz = sx;
+
+  return {
+    style: layer.style ?? '2.7d-toon',
+    expression,
+    pose,
+    palette: {
+      skin: layer.palette?.skin ?? '#F1C29B',
+      hair: layer.palette?.hair ?? '#1E2430',
+      outfit: layer.palette?.outfit ?? '#2563EB',
+      accent: layer.palette?.accent ?? '#F59E0B',
+      ink: layer.palette?.ink ?? '#121318',
+    },
+    accessories: layer.accessories ?? [],
+    blinkAmount: clamp01(blinkAmount),
+    mouthViseme,
+    mouthOpen: clamp01(mouthOpen),
+    squashScale: [sx, sy, sz],
+    headLocalOffset: [0, 54, 0],
+    headRadius: 28,
+  };
+}
+
+function evaluateVideoSourceTime(layer: VideoLayer, localTimeSec: number): number {
+  const rate = Math.max(0.05, layer.playbackRate ?? 1);
+  const trimStart = Math.max(0, layer.trimStart ?? 0);
+  const rawElapsed = Math.max(0, localTimeSec) * rate;
+  if (layer.trimEnd !== undefined && layer.trimEnd > trimStart) {
+    const span = layer.trimEnd - trimStart;
+    if (layer.loop) {
+      return trimStart + (rawElapsed % span);
+    }
+    return Math.min(layer.trimEnd, trimStart + rawElapsed);
+  }
+  return trimStart + rawElapsed;
+}
+
 function evaluateCameraRig(
   rig: CameraRig,
   timeSec: number,
   layerPositions: Map<string, Vec3>,
-  reactiveShakeBoost: number
+  reactiveShakeBoost: number,
+  projectDof?: Partial<CameraRig['dof']>
 ): EvaluatedCamera {
   const kfs = rig.keyframes;
   let position = interpolateProperty(kfs, timeSec, 'position', rig.position, lerpVec3);
@@ -552,20 +720,26 @@ function evaluateCameraRig(
     ];
   }
 
-  const baseDof = rig.dof ?? {
-    enabled: false,
-    focalDistance: 800,
-    aperture: 0,
-    maxBlur: 12,
+  const dofSrc = rig.dof ?? rig.depthOfField ?? projectDof;
+  const baseDof = {
+    enabled: dofSrc?.enabled ?? (dofSrc?.aperture !== undefined && dofSrc.aperture > 0),
+    focalDistance: dofSrc?.focalDistance ?? dofSrc?.focusDistance ?? 800,
+    aperture: dofSrc?.aperture ?? 0,
+    maxBlur: dofSrc?.maxBlur ?? dofSrc?.maxBlurRadius ?? 12,
   };
 
-  const focalDistance = interpolateProperty(
-    kfs,
-    timeSec,
-    'focalDistance',
-    baseDof.focalDistance,
-    lerp
+  const hasFocusKf = kfs?.some(
+    (k) => k.properties.focalDistance !== undefined || k.properties.focusDistance !== undefined
   );
+  const focalDistance = hasFocusKf
+    ? interpolateProperty(
+        kfs,
+        timeSec,
+        kfs?.some((k) => k.properties.focusDistance !== undefined) ? 'focusDistance' : 'focalDistance',
+        baseDof.focalDistance,
+        lerp
+      )
+    : baseDof.focalDistance;
   const aperture = interpolateProperty(kfs, timeSec, 'aperture', baseDof.aperture, lerp);
 
   let shakeOffset: Vec3 = [0, 0, 0];
@@ -604,7 +778,7 @@ function evaluateStaggeredText(
   localTimeSec: number,
   textRevealOverride: number | undefined
 ): { reveal: number; glyphs: EvaluatedGlyphState[] | undefined } {
-  if (layer.kind !== '2d' || !layer.text) {
+  if (layer.kind !== '2d' || !('text' in layer) || !layer.text) {
     return { reveal: 1, glyphs: undefined };
   }
 
@@ -823,16 +997,25 @@ function evaluateActiveCaption(
 export function evaluateSceneFrame(
   project: KinetaProject,
   frameIndex: number,
-  subframeOffset = 0
+  subframeOrOptions: number | EvaluateSceneOptions = 0
 ): EvaluatedFrame {
+  const opts: EvaluateSceneOptions =
+    typeof subframeOrOptions === 'number'
+      ? { subframeOffset: subframeOrOptions }
+      : subframeOrOptions ?? {};
+  const subframeOffset = opts.subframeOffset ?? 0;
+
   const fps = Math.max(1, project.canvas.fps);
   const totalFrames = Math.max(1, Math.round(project.canvas.durationSeconds * fps));
   const clampedFrame = Math.min(totalFrames - 1, Math.max(0, frameIndex));
   const wallTimeSec = (clampedFrame + subframeOffset) / fps;
 
-  const activeScene =
-    project.scenes.find((s) => wallTimeSec >= s.startSec && wallTimeSec <= s.endSec) ??
-    project.scenes[0];
+  let activeSceneIdx =
+    opts.sceneIndexOverride !== undefined
+      ? Math.max(0, Math.min(project.scenes.length - 1, opts.sceneIndexOverride))
+      : project.scenes.findIndex((s) => wallTimeSec >= s.startSec && wallTimeSec <= s.endSec);
+  if (activeSceneIdx < 0) activeSceneIdx = 0;
+  const activeScene = project.scenes[activeSceneIdx];
 
   const timeSec = remapSceneTime(activeScene, wallTimeSec);
   const effectiveFrame = Math.max(0, Math.round(timeSec * fps));
@@ -870,6 +1053,7 @@ export function evaluateSceneFrame(
       intensity: 0.4,
       roughness: 0.15,
     },
+    ...(envCfg?.ssao ? { ssao: envCfg.ssao } : {}),
     postProcess: envCfg?.postProcess ?? {
       toneMapping: 'none',
       exposure: 1,
@@ -882,9 +1066,13 @@ export function evaluateSceneFrame(
     },
   };
 
-  const physicsSnapshot = project.physics?.enabled
-    ? simulatePhysicsUpToFrame(project, effectiveFrame)
-    : undefined;
+  const physicsSnapshot =
+    opts.prebakedPhysicsSnapshot ??
+    (opts.bakedPhysicsTimeline
+      ? lookupBakedPhysicsFrame(opts.bakedPhysicsTimeline, effectiveFrame)
+      : project.physics?.enabled
+      ? simulatePhysicsUpToFrame(project, effectiveFrame)
+      : undefined);
 
   const words = project.captions?.wordTimeline ?? project.wordTimeline ?? [];
   const bindings = project.reactiveBindings ?? [];
@@ -897,12 +1085,15 @@ export function evaluateSceneFrame(
     const pulse =
       b.source === 'beat'
         ? evaluateBeatPulse(project, timeSec, decay)
+        : b.source === 'audioRms'
+        ? evaluateAudioRms(opts.audioFeaturesByTrack, b.trackId, clampedFrame).rms
         : evaluateWordPopPulse(words, timeSec, decay);
     reactiveShakeBoost += pulse * b.strength;
   }
 
   interface LocalLayerEval {
     layer: KinetaLayer;
+    kind: KinetaLayer['kind'];
     active: boolean;
     localTimeSec: number;
     normalizedTime: number;
@@ -920,6 +1111,8 @@ export function evaluateSceneFrame(
     morphProgress?: number;
     blendshapes?: Record<string, number>;
     evaluatedBones?: EvaluatedBoneState[];
+    characterState?: EvaluatedCharacterRigState;
+    videoSourceTimeSec?: number;
     chartProgress?: number;
     codeRevealProgress?: number;
   }
@@ -928,6 +1121,7 @@ export function evaluateSceneFrame(
   const sceneLayers = activeScene?.layers ?? [];
 
   for (const layer of sceneLayers) {
+    const resolvedKind = layer.kind;
     const inTime = timeSec >= layer.startSec && timeSec <= layer.endSec;
     const active = layer.visible !== false && inTime;
     const localTimeSec = timeSec - layer.startSec;
@@ -936,6 +1130,13 @@ export function evaluateSceneFrame(
 
     const kfs = layer.keyframes;
     let position = interpolateProperty(kfs, timeSec, 'position', layer.transform.position, lerpVec3);
+    const prevPosForVel = interpolateProperty(
+      kfs,
+      Math.max(layer.startSec, timeSec - 1 / fps),
+      'position',
+      layer.transform.position,
+      lerpVec3
+    );
     let rotation = interpolateProperty(kfs, timeSec, 'rotation', layer.transform.rotation, lerpVec3);
     let scale = interpolateProperty(kfs, timeSec, 'scale', layer.transform.scale, lerpVec3);
     let opacity = interpolateProperty(kfs, timeSec, 'opacity', layer.opacity ?? 1, lerp);
@@ -949,75 +1150,107 @@ export function evaluateSceneFrame(
           kfs,
           timeSec,
           'emissiveIntensity',
-          layer.kind === '3d' ? layer.material.emissiveIntensity ?? 0 : 0,
+          resolvedKind === '3d' && 'material' in layer ? layer.material.emissiveIntensity ?? 0 : 0,
           lerp
         )
       : undefined;
 
     const trimStart =
-      layer.kind === '2d' && layer.vector
+      resolvedKind === '2d' && 'vector' in layer && layer.vector
         ? interpolateProperty(kfs, timeSec, 'trimStart', layer.vector.trimStart ?? 0, lerp)
         : undefined;
     const trimEnd =
-      layer.kind === '2d' && layer.vector
+      resolvedKind === '2d' && 'vector' in layer && layer.vector
         ? interpolateProperty(kfs, timeSec, 'trimEnd', layer.vector.trimEnd ?? 1, lerp)
         : undefined;
     const trimOffset =
-      layer.kind === '2d' && layer.vector
+      resolvedKind === '2d' && 'vector' in layer && layer.vector
         ? interpolateProperty(kfs, timeSec, 'trimOffset', layer.vector.trimOffset ?? 0, lerp)
         : undefined;
     const morphProgress =
-      layer.kind === '2d' && layer.vector
+      resolvedKind === '2d' && 'vector' in layer && layer.vector
         ? interpolateProperty(kfs, timeSec, 'morphProgress', layer.vector.morphProgress ?? 0, lerp)
         : undefined;
 
+    let vy = (position[1] - prevPosForVel[1]) * fps;
     const physBody = physicsSnapshot?.bodies[layer.id];
     if (physBody && (physBody.bodyType === 'dynamic' || physBody.bodyType === 'kinematic')) {
       position = [physBody.position[0], physBody.position[1], physBody.position[2]];
       rotation = [physBody.rotation[0], physBody.rotation[1], physBody.rotation[2]];
+      vy = physBody.velocity[1];
     }
 
+    let reactiveMouthBoost = 0;
     for (const binding of bindings) {
       if (binding.targetLayerId !== layer.id || binding.property === 'cameraShake') continue;
       const decay = binding.decaySec ?? 0.24;
       const pulse =
         binding.source === 'beat'
           ? evaluateBeatPulse(project, timeSec, decay)
+          : binding.source === 'audioRms'
+          ? evaluateAudioRms(opts.audioFeaturesByTrack, binding.trackId, clampedFrame).rms
           : evaluateWordPopPulse(words, timeSec, decay);
       const boost = pulse * binding.strength;
       if (binding.property === 'scale') {
         scale = [scale[0] + boost, scale[1] + boost, scale[2] + boost];
+      } else if (binding.property === 'scaleY') {
+        scale = [scale[0], Math.max(0.05, scale[1] + boost), scale[2]];
       } else if (binding.property === 'opacity') {
         opacity = clamp01(opacity + boost);
+      } else if (binding.property === 'mouthOpen') {
+        reactiveMouthBoost += boost;
       } else if (binding.property === 'emissiveIntensity') {
         const baseEm =
           emissiveIntensityOverride ??
-          (layer.kind === '3d' ? layer.material.emissiveIntensity ?? 0 : 0);
+          (resolvedKind === '3d' && 'material' in layer ? layer.material.emissiveIntensity ?? 0 : 0);
         emissiveIntensityOverride = Math.max(0, baseEm + boost);
       }
     }
 
     const evaluatedBones =
-      layer.kind === '3d' || layer.kind === '2.7d'
+      (resolvedKind === '3d' || resolvedKind === '2.7d' || resolvedKind === 'characterRig') &&
+      'skeleton' in layer
         ? evaluateSkeletonBones(layer.skeleton, localTimeSec)
         : undefined;
 
     const blendshapes =
-      layer.kind === '3d' || layer.kind === '2.7d' ? layer.blendshapes : undefined;
+      (resolvedKind === '3d' || resolvedKind === '2.7d' || resolvedKind === 'characterRig') &&
+      'blendshapes' in layer
+        ? layer.blendshapes
+        : undefined;
+
+    const characterState =
+      resolvedKind === 'characterRig'
+        ? evaluateCharacterRig(
+            layer as CharacterRigLayer,
+            localTimeSec,
+            timeSec,
+            clampedFrame,
+            vy,
+            opts.audioFeaturesByTrack,
+            reactiveMouthBoost
+          )
+        : undefined;
+
+    const videoSourceTimeSec =
+      resolvedKind === 'video'
+        ? evaluateVideoSourceTime(layer as VideoLayer, localTimeSec)
+        : undefined;
 
     const chartProgress =
-      layer.kind === '2d' && layer.chart
+      resolvedKind === '2d' && 'chart' in layer && layer.chart
         ? layer.chart.animateProgress ??
           evaluateEasing(clamp01(localTimeSec / 1.15), 'power4.out', 1.15)
         : undefined;
 
     const codeRevealProgress =
-      layer.kind === '2d' && layer.codeBlock
+      resolvedKind === '2d' && 'codeBlock' in layer && layer.codeBlock
         ? layer.codeBlock.revealProgress ?? clamp01(localTimeSec / 1.4)
         : undefined;
 
     localById.set(layer.id, {
       layer,
+      kind: resolvedKind,
       active,
       localTimeSec,
       normalizedTime,
@@ -1035,6 +1268,8 @@ export function evaluateSceneFrame(
       morphProgress,
       blendshapes,
       evaluatedBones,
+      characterState,
+      videoSourceTimeSec,
       chartProgress,
       codeRevealProgress,
     });
@@ -1074,6 +1309,7 @@ export function evaluateSceneFrame(
 
   const preLayers: Array<{
     layer: KinetaLayer;
+    kind: KinetaLayer['kind'];
     localTimeSec: number;
     normalizedTime: number;
     position: Vec3;
@@ -1090,6 +1326,8 @@ export function evaluateSceneFrame(
     morphProgress?: number;
     blendshapes?: Record<string, number>;
     evaluatedBones?: EvaluatedBoneState[];
+    characterState?: EvaluatedCharacterRigState;
+    videoSourceTimeSec?: number;
     particles?: EvaluatedParticle[];
     volumeVoxels?: EvaluatedVolumeVoxel[];
     volumeHash?: string;
@@ -1118,10 +1356,11 @@ export function evaluateSceneFrame(
     let volumeVoxels: EvaluatedVolumeVoxel[] | undefined;
     let volumeHash: string | undefined;
 
-    if (layer.kind === 'particles') {
-      if (layer.mode === 'volumetricGrid') {
+    if (entry.kind === 'particles') {
+      const pLayer = layer as ParticleLayer;
+      if (pLayer.mode === 'volumetricGrid') {
         const vol = evaluateVolumeVoxels(
-          layer,
+          pLayer,
           worldTRS.position,
           Math.max(0, Math.round(entry.localTimeSec * fps)),
           fps
@@ -1129,12 +1368,12 @@ export function evaluateSceneFrame(
         volumeVoxels = vol.voxels;
         volumeHash = vol.stateHash;
       } else {
-        const emitterOrigin = transformPointMat4Arr(worldMatrix, layer.emitterPosition);
-        particles = evaluateParticles(layer, emitterOrigin, entry.localTimeSec);
+        const emitterOrigin = transformPointMat4Arr(worldMatrix, pLayer.emitterPosition);
+        particles = evaluateParticles(pLayer, emitterOrigin, entry.localTimeSec);
       }
-    } else if (layer.kind === 'volume') {
+    } else if (entry.kind === 'volume') {
       const vol = evaluateVolumeVoxels(
-        layer,
+        layer as VolumeLayer,
         worldTRS.position,
         Math.max(0, Math.round(entry.localTimeSec * fps)),
         fps
@@ -1145,6 +1384,7 @@ export function evaluateSceneFrame(
 
     preLayers.push({
       layer,
+      kind: entry.kind,
       localTimeSec: entry.localTimeSec,
       normalizedTime: entry.normalizedTime,
       position: worldTRS.position,
@@ -1161,6 +1401,8 @@ export function evaluateSceneFrame(
       morphProgress: entry.morphProgress,
       blendshapes: entry.blendshapes,
       evaluatedBones: entry.evaluatedBones,
+      characterState: entry.characterState,
+      videoSourceTimeSec: entry.videoSourceTimeSec,
       particles,
       volumeVoxels,
       volumeHash,
@@ -1170,7 +1412,13 @@ export function evaluateSceneFrame(
   }
 
   const cameraRig = activeScene?.camera ?? project.camera;
-  const camera = evaluateCameraRig(cameraRig, timeSec, layerPositions, reactiveShakeBoost);
+  const camera = evaluateCameraRig(
+    cameraRig,
+    timeSec,
+    layerPositions,
+    reactiveShakeBoost,
+    project.depthOfField
+  );
 
   const activeLayers: EvaluatedLayer[] = preLayers.map((item) => {
     const { reveal, glyphs } = evaluateStaggeredText(
@@ -1187,7 +1435,7 @@ export function evaluateSceneFrame(
     return {
       id: item.layer.id,
       name: item.layer.name,
-      kind: item.layer.kind,
+      kind: item.kind,
       layer: item.layer,
       localTimeSec: item.localTimeSec,
       normalizedTime: item.normalizedTime,
@@ -1207,6 +1455,8 @@ export function evaluateSceneFrame(
       glyphs,
       particles: item.particles,
       evaluatedBones: item.evaluatedBones,
+      characterState: item.characterState,
+      videoSourceTimeSec: item.videoSourceTimeSec,
       volumeVoxels: item.volumeVoxels,
       volumeHash: item.volumeHash,
       chartProgress: item.chartProgress,
@@ -1235,6 +1485,39 @@ export function evaluateSceneFrame(
 
   const activeCaption = evaluateActiveCaption(project, timeSec);
 
+  let activeTransition: EvaluatedTransitionState | undefined;
+  if (
+    opts.sceneIndexOverride === undefined &&
+    activeScene?.transitionOut &&
+    activeScene.transitionOut.type !== 'cut' &&
+    activeSceneIdx + 1 < project.scenes.length
+  ) {
+    const tOut = activeScene.transitionOut;
+    const dur = Math.max(0.05, tOut.durationSeconds ?? tOut.durationSec ?? 0.35);
+    const transStart = activeScene.endSec - dur;
+    if (wallTimeSec >= transStart && wallTimeSec <= activeScene.endSec) {
+      const progress = clamp01((wallTimeSec - transStart) / dur);
+      const easedProgress = evaluateEasing(progress, tOut.easing ?? 'easeInOutCubic', dur);
+      const nextScene = project.scenes[activeSceneIdx + 1];
+      activeTransition = {
+        type: tOut.type,
+        progress,
+        easedProgress,
+        direction: tOut.direction ?? 'left',
+        outgoingSceneIndex: activeSceneIdx,
+        incomingSceneIndex: activeSceneIdx + 1,
+        outgoingSceneId: activeScene.id,
+        incomingSceneId: nextScene.id,
+      };
+    }
+  }
+
+  const motionBlur = cameraRig.motionBlur ?? project.motionBlur ?? (
+    project.canvas.shutterAngle && project.canvas.shutterAngle > 0
+      ? { enabled: true, shutterAngle: project.canvas.shutterAngle, samples: project.canvas.motionBlurSamples ?? 4 }
+      : undefined
+  );
+
   const hashPayload = JSON.stringify({
     w: project.canvas.width,
     h: project.canvas.height,
@@ -1245,6 +1528,7 @@ export function evaluateSceneFrame(
     lights,
     phys: physicsSnapshot?.stateHash,
     cap: activeCaption,
+    ...(activeTransition ? { trans: activeTransition } : {}),
     layers: activeLayers.map((l) => ({
       id: l.id,
       pid: l.layer.parentId,
@@ -1264,6 +1548,20 @@ export function evaluateSceneFrame(
       bn: l.evaluatedBones?.map((b) => b.worldTail.map((v) => Math.round(v * 100))),
       cp: l.chartProgress !== undefined ? Math.round(l.chartProgress * 1000) : undefined,
       cr: l.codeRevealProgress !== undefined ? Math.round(l.codeRevealProgress * 1000) : undefined,
+      ...(l.characterState
+        ? {
+            ch: {
+              exp: l.characterState.expression,
+              pose: l.characterState.pose,
+              bk: Math.round(l.characterState.blinkAmount * 100),
+              mv: l.characterState.mouthViseme,
+              mo: Math.round(l.characterState.mouthOpen * 100),
+            },
+          }
+        : {}),
+      ...(l.videoSourceTimeSec !== undefined
+        ? { vt: Math.round(l.videoSourceTimeSec * 1000) }
+        : {}),
     })),
   });
 
@@ -1278,7 +1576,10 @@ export function evaluateSceneFrame(
     environment,
     activeSceneId: activeScene?.id ?? 'default',
     activeSceneName: activeScene?.name ?? 'Main Scene',
+    activeSceneIndex: activeSceneIdx,
     camera,
+    ...(motionBlur ? { motionBlur } : {}),
+    ...(activeTransition ? { activeTransition } : {}),
     lights,
     layers: activeLayers,
     activeMarkers,

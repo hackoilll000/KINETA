@@ -5,7 +5,21 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
-import { applyJsonPatchOps, KinetaMcpServer } from '../packages/kineta-mcp/src/server';
+import {
+  computeFrameCacheHash,
+  computeProjectCacheId,
+  FrameCache,
+} from '../packages/kineta-mcp/src/frameCache';
+import {
+  createRenderContext,
+  renderHeadlessPreviewRgba,
+} from '../packages/kineta-mcp/src/headlessRenderer';
+import {
+  applyJsonPatchOps,
+  KinetaMcpServer,
+  lintKinetaLayout,
+  renderVideoNodeFfmpeg,
+} from '../packages/kineta-mcp/src/server';
 import {
   clearClothSnapshotCache,
   clearFluidSnapshotCache,
@@ -480,6 +494,376 @@ async function main(): Promise<void> {
     const mp4Size = fs.statSync(tmpMp4).size;
     assert.ok(mp4Size > 1000, `Unexpectedly small MP4 (${mp4Size} bytes)`);
     console.log(`[PASS] kineta-mcp kineta_render_video (multi-track sidechain ducking + loudnorm) MP4=${mp4Size} bytes`);
+
+    // 19. FrameCache hit/miss byte-exact parity + automatic invalidation on property change
+    const fcDir = path.join(tmpDir, 'fc-cache');
+    const fc = new FrameCache(fcDir);
+    const fcProj = structuredClone(miniProject);
+    const fcProjId = computeProjectCacheId(fcProj);
+    const fcCtx = createRenderContext(320, 180);
+    const fcEval0 = evaluateSceneFrame(fcProj, 0);
+    const fcRender0 = renderHeadlessPreviewRgba(fcProj, 0, 320, 'beauty', { ctx: fcCtx });
+    const fcHash0 = computeFrameCacheHash(fcEval0, {
+      renderPass: 'beauty',
+      width: fcRender0.width,
+      height: fcRender0.height,
+    });
+    assert.equal(fc.get(fcProjId, fcHash0, fcRender0.rgba.byteLength), null, 'Expected cold cache miss');
+    fc.put(
+      fcProjId,
+      fcHash0,
+      new Uint8ClampedArray(fcRender0.rgba.buffer, fcRender0.rgba.byteOffset, fcRender0.rgba.byteLength)
+    );
+    const fcHit0 = fc.get(fcProjId, fcHash0, fcRender0.rgba.byteLength);
+    assert.ok(fcHit0, 'Expected warm cache hit');
+    assert.deepEqual(Buffer.from(fcHit0), Buffer.from(fcRender0.rgba), 'FrameCache hit bytes mismatch');
+
+    fcProj.scenes[0].layers[0].transform.position[0] += 40;
+    const fcEvalMut = evaluateSceneFrame(fcProj, 0);
+    const fcHashMut = computeFrameCacheHash(fcEvalMut, {
+      renderPass: 'beauty',
+      width: fcRender0.width,
+      height: fcRender0.height,
+    });
+    assert.notEqual(fcHashMut, fcHash0, 'FrameCache hash did not invalidate after layer edit');
+    assert.equal(fc.get(fcProjId, fcHashMut, fcRender0.rgba.byteLength), null, 'Mutated scene hit stale cache entry');
+    console.log(`[PASS] FrameCache SHA-256 hit/miss parity & auto-invalidation | h0=${fcHash0.slice(0, 12)}`);
+
+    // 20. Half-res Poisson SSAO determinism & crevice darkening check
+    const ssaoScene: KinetaProject = {
+      version: '1.0',
+      meta: { title: 'SSAO Verify', author: 'AYUSH MONDAL', seed: 99 },
+      canvas: { width: 240, height: 136, fps: 24, durationSeconds: 1, backgroundColor: '#1E222A' },
+      camera: { position: [0, 30, 320], target: [0, 0, 0], fov: 45, near: 10, far: 4000 },
+      lights: [{ id: 'key', type: 'directional', color: '#FFFFFF', intensity: 1.15, position: [180, 260, 340] }],
+      environment: {
+        skyTopColor: '#252A34',
+        skyBottomColor: '#181B22',
+        ssao: { enabled: true, radius: 22, intensity: 0.9, bias: 3, samples: 8, seed: 1337 },
+      },
+      scenes: [
+        {
+          id: 'ssao-s1',
+          name: 'SSAO',
+          startSec: 0,
+          endSec: 1,
+          layers: [
+            {
+              id: 'back-wall',
+              name: 'Wall',
+              kind: '3d',
+              meshType: 'cube',
+              radius: 120,
+              startSec: 0,
+              endSec: 1,
+              transform: { position: [0, 0, -40], rotation: [0, 0, 0], scale: [1.6, 1.2, 0.2] },
+              material: { color: '#D1D5DB', metalness: 0.1, roughness: 0.7 },
+            },
+            {
+              id: 'front-cube',
+              name: 'Front',
+              kind: '3d',
+              meshType: 'cube',
+              radius: 65,
+              startSec: 0,
+              endSec: 1,
+              transform: { position: [0, 0, 24], rotation: [12, 20, 0], scale: [1, 1, 1] },
+              material: { color: '#E2E4E9', metalness: 0.2, roughness: 0.5 },
+            },
+          ],
+        },
+      ],
+    };
+    const ssaoA = renderHeadlessPreviewRgba(ssaoScene, 0, 240, 'beauty').rgba;
+    const ssaoB = renderHeadlessPreviewRgba(ssaoScene, 0, 240, 'beauty').rgba;
+    const ssaoShaA = crypto.createHash('sha256').update(ssaoA).digest('hex');
+    const ssaoShaB = crypto.createHash('sha256').update(ssaoB).digest('hex');
+    assert.equal(ssaoShaA, ssaoShaB, 'Half-res SSAO render is non-deterministic');
+    const noSsaoScene = structuredClone(ssaoScene);
+    noSsaoScene.environment!.ssao!.enabled = false;
+    const noSsaoBuf = renderHeadlessPreviewRgba(noSsaoScene, 0, 240, 'beauty').rgba;
+    let sumSsao = 0;
+    let sumNoSsao = 0;
+    for (let i = 0; i < ssaoA.length; i += 4) {
+      sumSsao += ssaoA[i] + ssaoA[i + 1] + ssaoA[i + 2];
+      sumNoSsao += noSsaoBuf[i] + noSsaoBuf[i + 1] + noSsaoBuf[i + 2];
+    }
+    assert.ok(sumSsao < sumNoSsao, `Expected SSAO to darken crevices (${sumSsao} vs ${sumNoSsao})`);
+    console.log(`[PASS] half-res Poisson SSAO determinism & crevice darkening | sha=${ssaoShaA.slice(0, 16)}`);
+
+    // 21. characterRig + autoBlink + lipSyncTrackId deterministic viseme progression
+    const rigTalkProject: KinetaProject = {
+      version: '1.0',
+      meta: { title: 'CharacterRig Verify', author: 'AYUSH MONDAL', seed: 12 },
+      canvas: { width: 240, height: 240, fps: 30, durationSeconds: 2, backgroundColor: '#121216' },
+      camera: { position: [0, 20, 420], target: [0, 10, 0], fov: 45, near: 10, far: 4000 },
+      lights: [{ id: 'amb', type: 'ambient', color: '#FFFFFF', intensity: 0.9 }],
+      scenes: [
+        {
+          id: 'char-s1',
+          name: 'Char',
+          startSec: 0,
+          endSec: 2,
+          layers: [
+            {
+              id: 'hero-rig',
+              name: 'Hero',
+              kind: 'characterRig',
+              style: '2.7d-toon',
+              expression: 'happy',
+              pose: 'celebrate',
+              accessories: ['hat', 'glasses', 'badge'],
+              autoBlink: true,
+              lipSyncTrackId: 'vox',
+              squashStretch: true,
+              startSec: 0,
+              endSec: 2,
+              transform: { position: [0, 0, 0], rotation: [0, 0, 0], scale: [1, 1, 1] },
+            },
+          ],
+        },
+      ],
+    };
+    const audioFeatures = {
+      vox: {
+        rmsByFrame: [0.005, 0.36, 0.16],
+        zcrByFrame: [0.02, 0.38, 0.06],
+      },
+    };
+    const charEv0 = evaluateSceneFrame(rigTalkProject, 0, { audioFeaturesByTrack: audioFeatures });
+    const charEv1 = evaluateSceneFrame(rigTalkProject, 1, { audioFeaturesByTrack: audioFeatures });
+    const charEv2 = evaluateSceneFrame(rigTalkProject, 2, { audioFeaturesByTrack: audioFeatures });
+    assert.equal(charEv0.layers[0].characterState?.mouthViseme, 'closed');
+    assert.equal(charEv1.layers[0].characterState?.mouthViseme, 'ee');
+    assert.equal(charEv2.layers[0].characterState?.mouthViseme, 'oh');
+    const charRenderA = renderHeadlessPreviewRgba(rigTalkProject, 1, 240, 'beauty', {
+      audioFeaturesByTrack: audioFeatures,
+    }).rgba;
+    const charRenderB = renderHeadlessPreviewRgba(rigTalkProject, 1, 240, 'beauty', {
+      audioFeaturesByTrack: audioFeatures,
+    }).rgba;
+    assert.deepEqual(Buffer.from(charRenderA), Buffer.from(charRenderB), 'characterRig render non-deterministic');
+    console.log('[PASS] characterRig lip-sync visemes (closed/ee/oh) + autoBlink determinism');
+
+    // 22. Scene transitionOut (whipPan) zero-flash check
+    const transProject: KinetaProject = {
+      version: '1.0',
+      meta: { title: 'WhipPan Verify', author: 'AYUSH MONDAL', seed: 55 },
+      canvas: { width: 240, height: 136, fps: 30, durationSeconds: 2, backgroundColor: '#121214' },
+      camera: { position: [0, 0, 500], target: [0, 0, 0], fov: 45, near: 10, far: 4000 },
+      lights: [{ id: 'amb', type: 'ambient', color: '#FFFFFF', intensity: 1 }],
+      scenes: [
+        {
+          id: 't-s1',
+          name: 'Scene 1',
+          startSec: 0,
+          endSec: 1.0,
+          backgroundColor: '#1D4ED8',
+          transitionOut: { type: 'whipPan', durationSeconds: 0.4, direction: 'left' },
+          layers: [
+            {
+              id: 'b1',
+              name: 'Box1',
+              kind: '3d',
+              meshType: 'cube',
+              radius: 80,
+              startSec: 0,
+              endSec: 1.0,
+              transform: { position: [-40, 0, 0], rotation: [10, 20, 0], scale: [1, 1, 1] },
+              material: { color: '#FACC15', metalness: 0.2, roughness: 0.4 },
+            },
+          ],
+        },
+        {
+          id: 't-s2',
+          name: 'Scene 2',
+          startSec: 1.0,
+          endSec: 2.0,
+          backgroundColor: '#B91C1C',
+          layers: [
+            {
+              id: 'b2',
+              name: 'Box2',
+              kind: '3d',
+              meshType: 'sphere',
+              radius: 85,
+              startSec: 1.0,
+              endSec: 2.0,
+              transform: { position: [40, 0, 0], rotation: [0, 0, 0], scale: [1, 1, 1] },
+              material: { color: '#E2E8F0', metalness: 0.3, roughness: 0.3 },
+            },
+          ],
+        },
+      ],
+    };
+    const trMidA = renderHeadlessPreviewRgba(transProject, 24, 240, 'beauty').rgba; // t=0.80s
+    const trMidB = renderHeadlessPreviewRgba(transProject, 24, 240, 'beauty').rgba;
+    const trBefore = renderHeadlessPreviewRgba(transProject, 5, 240, 'beauty').rgba;
+    const trAfter = renderHeadlessPreviewRgba(transProject, 45, 240, 'beauty').rgba;
+    assert.deepEqual(Buffer.from(trMidA), Buffer.from(trMidB), 'whipPan transition non-deterministic');
+    let lumaSum = 0;
+    for (let i = 0; i < trMidA.length; i += 4) {
+      lumaSum += 0.2126 * trMidA[i] + 0.7152 * trMidA[i + 1] + 0.0722 * trMidA[i + 2];
+    }
+    const meanLuma = lumaSum / (trMidA.length / 4);
+    assert.ok(meanLuma > 25, `Expected non-black whipPan midpoint frame (meanLuma=${meanLuma.toFixed(1)})`);
+    assert.notEqual(
+      crypto.createHash('sha256').update(trMidA).digest('hex'),
+      crypto.createHash('sha256').update(trBefore).digest('hex')
+    );
+    assert.notEqual(
+      crypto.createHash('sha256').update(trMidA).digest('hex'),
+      crypto.createHash('sha256').update(trAfter).digest('hex')
+    );
+    console.log(`[PASS] transitionOut=whipPan zero-flash compositing | meanLuma=${meanLuma.toFixed(1)}`);
+
+    // 23. video layer deterministic trimmed & looped playback
+    const tmpClip = path.join(tmpDir, 'clip.mp4');
+    await execFileAsync('ffmpeg', [
+      '-y',
+      '-f',
+      'lavfi',
+      '-i',
+      'testsrc=duration=0.6:size=96x64:rate=15',
+      '-pix_fmt',
+      'yuv420p',
+      tmpClip,
+    ]);
+    const videoProject: KinetaProject = {
+      version: '1.0',
+      meta: { title: 'Video Layer Verify', author: 'AYUSH MONDAL', seed: 33 },
+      canvas: { width: 160, height: 120, fps: 15, durationSeconds: 1, backgroundColor: '#121214' },
+      camera: { position: [0, 0, 400], target: [0, 0, 0], fov: 45, near: 10, far: 4000 },
+      lights: [{ id: 'amb', type: 'ambient', color: '#FFFFFF', intensity: 1 }],
+      scenes: [
+        {
+          id: 'vid-s1',
+          name: 'Video',
+          startSec: 0,
+          endSec: 1,
+          layers: [
+            {
+              id: 'clip-layer',
+              name: 'Clip',
+              kind: 'video',
+              src: tmpClip,
+              trimStart: 0.1,
+              trimEnd: 0.4,
+              playbackRate: 1.0,
+              loop: true,
+              width: 120,
+              height: 80,
+              startSec: 0,
+              endSec: 1,
+              transform: { position: [0, 0, 0], rotation: [0, 0, 0], scale: [1, 1, 1] },
+            },
+          ],
+        },
+      ],
+    };
+    const vidEv0 = evaluateSceneFrame(videoProject, 0);
+    const vidEv6 = evaluateSceneFrame(videoProject, 6); // 0.4s -> wrapped past 0.3s span back near 0.2s
+    assert.ok(Math.abs((vidEv0.layers[0].videoSourceTimeSec ?? -1) - 0.1) < 0.001);
+    assert.ok((vidEv6.layers[0].videoSourceTimeSec ?? 0) >= 0.1 && (vidEv6.layers[0].videoSourceTimeSec ?? 1) < 0.4);
+    const vidFrameA = renderHeadlessPreviewRgba(videoProject, 2, 160, 'beauty').rgba;
+    const vidFrameB = renderHeadlessPreviewRgba(videoProject, 2, 160, 'beauty').rgba;
+    const vidFrame0 = renderHeadlessPreviewRgba(videoProject, 0, 160, 'beauty').rgba;
+    assert.deepEqual(Buffer.from(vidFrameA), Buffer.from(vidFrameB), 'video layer render non-deterministic');
+    assert.notEqual(
+      crypto.createHash('sha256').update(vidFrameA).digest('hex'),
+      crypto.createHash('sha256').update(vidFrame0).digest('hex'),
+      'Expected distinct decoded video frames across timestamps'
+    );
+    console.log('[PASS] video layer trimmed/looped FFmpeg frame decoding & determinism');
+
+    // 24. kineta_lint_layout layout & WCAG contrast & caption-head collision check
+    const badLayoutProject: KinetaProject = {
+      version: '1.0',
+      meta: { title: 'Bad Layout', author: 'AYUSH MONDAL', seed: 1 },
+      canvas: { width: 720, height: 1280, fps: 30, durationSeconds: 2, backgroundColor: '#121216' },
+      camera: { position: [0, 0, 720], target: [0, 0, 0], fov: 45, near: 10, far: 4000 },
+      lights: [{ id: 'amb', type: 'ambient', color: '#FFFFFF', intensity: 1 }],
+      captions: {
+        enabled: true,
+        style: 'word-pop-stroke',
+        positionY: 0.44,
+        fontSize: 52,
+        wordTimeline: [{ word: 'COLLIDE', startSec: 0, endSec: 2, emphasis: 'alert' }],
+      },
+      scenes: [
+        {
+          id: 'lint-s1',
+          name: 'Lint',
+          startSec: 0,
+          endSec: 2,
+          layers: [
+            {
+              id: 'presenter',
+              name: 'Presenter',
+              kind: 'characterRig',
+              style: '2.7d-toon',
+              startSec: 0,
+              endSec: 2,
+              transform: { position: [0, -20, 0], rotation: [0, 0, 0], scale: [1, 1, 1] },
+            },
+            {
+              id: 'bad-headline',
+              name: 'BadText',
+              kind: '2d',
+              startSec: 0,
+              endSec: 2,
+              transform: { position: [0, 240, 0], rotation: [0, 0, 0], scale: [1, 1, 1] },
+              text: {
+                content: 'THIS EXTREMELY LONG HEADLINE DEFINITELY OVERFLOWS THE NARROW CANVAS SAFE MARGIN WIDTH',
+                fontSize: 48,
+                color: '#191B20',
+                align: 'center',
+              },
+            },
+          ],
+        },
+      ],
+    };
+    const lintReport = lintKinetaLayout(badLayoutProject, tmpDir, [0.5]);
+    assert.equal(lintReport.ok, false, 'Expected lintKinetaLayout to report errors');
+    const issueCodes = new Set(lintReport.issues.map((i) => i.code));
+    assert.ok(issueCodes.has('TEXT_OVERFLOW'), 'Expected TEXT_OVERFLOW defect');
+    assert.ok(issueCodes.has('LOW_CONTRAST'), 'Expected LOW_CONTRAST defect');
+    assert.ok(issueCodes.has('CAPTION_HEAD_COLLISION'), 'Expected CAPTION_HEAD_COLLISION defect');
+    console.log(`[PASS] kineta_lint_layout caught defects: ${[...issueCodes].join(', ')}`);
+
+    // 25. Multi-worker worker_threads parity vs single-worker renderVideoNodeFfmpeg
+    const outW1 = path.join(tmpDir, 'parity_w1.mp4');
+    const outW2 = path.join(tmpDir, 'parity_w2.mp4');
+    const parityScene: KinetaProject = {
+      ...miniProject,
+      audioTracks: undefined,
+      canvas: { width: 128, height: 72, fps: 12, durationSeconds: 0.5, backgroundColor: '#121214' },
+    };
+    await renderVideoNodeFfmpeg(parityScene, tmpDir, outW1, {
+      preset: 'low-mem',
+      workers: 1,
+      useCache: false,
+    });
+    await renderVideoNodeFfmpeg(parityScene, tmpDir, outW2, {
+      preset: 'low-mem',
+      workers: 2,
+      useCache: false,
+    });
+    const decodeRaw = async (mp4: string): Promise<Buffer> => {
+      const { stdout } = await execFileAsync(
+        'ffmpeg',
+        ['-v', 'error', '-i', mp4, '-f', 'rawvideo', '-pix_fmt', 'rgba', 'pipe:1'],
+        { encoding: 'buffer', maxBuffer: 16 * 1024 * 1024 }
+      );
+      return stdout;
+    };
+    const rawW1 = await decodeRaw(outW1);
+    const rawW2 = await decodeRaw(outW2);
+    const shaW1 = crypto.createHash('sha256').update(rawW1).digest('hex');
+    const shaW2 = crypto.createHash('sha256').update(rawW2).digest('hex');
+    assert.equal(shaW1, shaW2, 'Multi-worker video frames diverged from single-worker output');
+    console.log(`[PASS] worker_threads multi-worker (w=2) byte-exact parity | sha=${shaW1.slice(0, 16)}`);
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }

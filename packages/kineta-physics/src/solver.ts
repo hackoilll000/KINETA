@@ -715,3 +715,202 @@ export function simulatePhysicsUpToFrame(
 export function clearPhysicsSnapshotCache(): void {
   timelineCache.clear();
 }
+
+export interface BakedPhysicsBodyMeta {
+  id: string;
+  bodyType: PhysicsBodyState['bodyType'];
+  mass: number;
+  collider: PhysicsBodyState['collider'];
+  colliderRadius: number;
+  halfExtents: PhysicsVec3;
+  restitution: number;
+  friction: number;
+  initialPosition: PhysicsVec3;
+  initialRotation: PhysicsVec3;
+  startSec: number;
+  endSec: number;
+}
+
+export interface BakedPhysicsTimeline {
+  enabled: boolean;
+  fps: number;
+  totalFrames: number;
+  strideFloats: 9;
+  bodyIds: string[];
+  bodyMeta: BakedPhysicsBodyMeta[];
+  /** Compact Float32Array indexed by (frameIndex * bodyCount + bodyIndex) * 9 */
+  data: Float32Array;
+  /** Exact Float64Array backing for bit-exact parity with simulatePhysicsUpToFrame */
+  exactData: Float64Array;
+  stateHashes: string[];
+}
+
+export function bakePhysicsTimeline(
+  project: PhysicsProjectInput,
+  totalFramesOverride?: number
+): BakedPhysicsTimeline {
+  const fps = Math.max(1, project.canvas.fps);
+  const totalFrames = Math.max(
+    1,
+    Math.floor(totalFramesOverride ?? Math.round(project.canvas.durationSeconds * fps))
+  );
+  const dt = 1 / fps;
+  const world = project.physics;
+
+  if (!world?.enabled) {
+    const emptyHashes: string[] = new Array(totalFrames);
+    for (let f = 0; f < totalFrames; f++) {
+      emptyHashes[f] = computeBodyHash(f, f * dt, {});
+    }
+    return {
+      enabled: false,
+      fps,
+      totalFrames,
+      strideFloats: 9,
+      bodyIds: [],
+      bodyMeta: [],
+      data: new Float32Array(0),
+      exactData: new Float64Array(0),
+      stateHashes: emptyHashes,
+    };
+  }
+
+  const seed = world.seed ?? project.meta?.seed ?? 1337;
+  const defaultRestitution = world.restitution ?? 0.62;
+  const bodies = buildInitialBodies(project, defaultRestitution, seed);
+  const bodyIds = Object.keys(bodies).sort();
+  const bodyCount = bodyIds.length;
+  const strideFloats = 9 as const;
+
+  const bodyMeta: BakedPhysicsBodyMeta[] = bodyIds.map((id) => {
+    const b = bodies[id];
+    return {
+      id: b.id,
+      bodyType: b.bodyType,
+      mass: b.mass,
+      collider: b.collider,
+      colliderRadius: b.colliderRadius,
+      halfExtents: cloneVec3(b.halfExtents),
+      restitution: b.restitution,
+      friction: b.friction,
+      initialPosition: cloneVec3(b.initialPosition),
+      initialRotation: cloneVec3(b.initialRotation),
+      startSec: b.startSec,
+      endSec: b.endSec,
+    };
+  });
+
+  const data = new Float32Array(totalFrames * bodyCount * strideFloats);
+  const exactData = new Float64Array(totalFrames * bodyCount * strideFloats);
+  const stateHashes: string[] = new Array(totalFrames);
+
+  const recordFrame = (f: number): void => {
+    const frameBase = f * bodyCount * strideFloats;
+    for (let i = 0; i < bodyCount; i++) {
+      const b = bodies[bodyIds[i]];
+      const off = frameBase + i * strideFloats;
+      exactData[off] = b.position[0];
+      exactData[off + 1] = b.position[1];
+      exactData[off + 2] = b.position[2];
+      exactData[off + 3] = b.rotation[0];
+      exactData[off + 4] = b.rotation[1];
+      exactData[off + 5] = b.rotation[2];
+      exactData[off + 6] = b.velocity[0];
+      exactData[off + 7] = b.velocity[1];
+      exactData[off + 8] = b.velocity[2];
+
+      data[off] = b.position[0];
+      data[off + 1] = b.position[1];
+      data[off + 2] = b.position[2];
+      data[off + 3] = b.rotation[0];
+      data[off + 4] = b.rotation[1];
+      data[off + 5] = b.rotation[2];
+      data[off + 6] = b.velocity[0];
+      data[off + 7] = b.velocity[1];
+      data[off + 8] = b.velocity[2];
+    }
+    stateHashes[f] = computeBodyHash(f, f * dt, bodies);
+  };
+
+  recordFrame(0);
+
+  const substeps = Math.max(1, Math.min(16, Math.round(world.substeps ?? 4)));
+  const subDt = dt / substeps;
+  const gravity: PhysicsVec3 = world.gravity ?? [0, -980, 0];
+  const airDrag = world.airDrag ?? 0.04;
+  const floorY = world.floorY;
+  const joints = world.joints ?? [];
+
+  for (let f = 1; f < totalFrames; f++) {
+    const frameStartSec = (f - 1) * dt;
+    for (let s = 0; s < substeps; s++) {
+      const simTimeSec = frameStartSec + (s + 1) * subDt;
+      stepPhysicsSubstep(bodies, gravity, airDrag, floorY, joints, subDt, simTimeSec);
+    }
+    recordFrame(f);
+  }
+
+  return {
+    enabled: true,
+    fps,
+    totalFrames,
+    strideFloats,
+    bodyIds,
+    bodyMeta,
+    data,
+    exactData,
+    stateHashes,
+  };
+}
+
+export function lookupBakedPhysicsFrame(
+  baked: BakedPhysicsTimeline,
+  frameIndex: number
+): PhysicsFrameSnapshot {
+  const f = Math.max(0, Math.min(baked.totalFrames - 1, Math.floor(frameIndex)));
+  const dt = 1 / Math.max(1, baked.fps);
+  if (!baked.enabled || baked.bodyIds.length === 0) {
+    return {
+      frameIndex: f,
+      timeSec: f * dt,
+      bodies: {},
+      stateHash: baked.stateHashes[f] ?? computeBodyHash(f, f * dt, {}),
+    };
+  }
+
+  const bodyCount = baked.bodyIds.length;
+  const stride = baked.strideFloats;
+  const frameBase = f * bodyCount * stride;
+  const src = baked.exactData.length === baked.data.length ? baked.exactData : baked.data;
+  const bodies: Record<string, PhysicsBodyState> = {};
+
+  for (let i = 0; i < bodyCount; i++) {
+    const meta = baked.bodyMeta[i];
+    const off = frameBase + i * stride;
+    bodies[meta.id] = {
+      id: meta.id,
+      bodyType: meta.bodyType,
+      mass: meta.mass,
+      collider: meta.collider,
+      colliderRadius: meta.colliderRadius,
+      halfExtents: cloneVec3(meta.halfExtents),
+      restitution: meta.restitution,
+      friction: meta.friction,
+      position: [src[off], src[off + 1], src[off + 2]],
+      rotation: [src[off + 3], src[off + 4], src[off + 5]],
+      velocity: [src[off + 6], src[off + 7], src[off + 8]],
+      angularVelocity: [0, 0, 0],
+      initialPosition: cloneVec3(meta.initialPosition),
+      initialRotation: cloneVec3(meta.initialRotation),
+      startSec: meta.startSec,
+      endSec: meta.endSec,
+    };
+  }
+
+  return {
+    frameIndex: f,
+    timeSec: f * dt,
+    bodies,
+    stateHash: baked.stateHashes[f] ?? computeBodyHash(f, f * dt, bodies),
+  };
+}

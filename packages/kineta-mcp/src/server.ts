@@ -1,21 +1,42 @@
 import { execFile, spawn } from 'node:child_process';
 import fs from 'node:fs';
 import http from 'node:http';
+import os from 'node:os';
 import path from 'node:path';
 import readline from 'node:readline';
+import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
+import { Worker } from 'node:worker_threads';
+import { type BakedPhysicsTimeline, bakePhysicsTimeline } from '@kineta/physics';
+import { mat4LookAt, mat4Multiply, mat4Perspective, projectWorldPoint } from '@kineta/render';
 import {
+  type AudioFrameFeatures,
+  type AudioMasterPreset,
+  type CharacterRigLayer,
+  type EvaluatedLayer,
   evaluateSceneFrame,
   getTotalFrameCount,
-  validateKinetaProject,
   type KinetaProject,
+  type Layer25D,
+  type Layer2D,
   type RenderPassMode,
+  validateKinetaProject,
 } from '@kineta/schema';
 import { drawBitmapText, type Rgba } from './bitmapFont';
-import { renderHeadlessPreviewRgba } from './headlessRenderer';
+import {
+  collectAssetFingerprints,
+  computeFrameCacheHash,
+  computeProjectCacheId,
+  FrameCache,
+} from './frameCache';
+import { createRenderContext, renderHeadlessPreviewRgba } from './headlessRenderer';
 import { encodeRgbaToPng } from './png';
+import type { RenderWorkerInitData, RenderWorkerRequest, RenderWorkerResponse } from './renderWorker';
+import { measureTtfTextWidth, wrapTextLines } from './ttfFont';
 
 const execFileAsync = promisify(execFile);
+const __filenameServer = fileURLToPath(import.meta.url);
+const __dirnameServer = path.dirname(__filenameServer);
 
 export interface JsonPatchOp {
   op: 'add' | 'replace' | 'remove';
@@ -162,6 +183,60 @@ interface ResolvedAudioTrack {
   duckUnderTrackId?: string;
   duckDb?: number;
   reverb?: number;
+  masterPreset?: AudioMasterPreset;
+}
+
+export interface AnalyzedAudioResult {
+  ok: true;
+  audioPath: string;
+  durationSec: number;
+  fps: number;
+  bpm: number;
+  overallRms: number;
+  overallPeak: number;
+  rmsByFrame: number[];
+  zcrByFrame: number[];
+  peakByFrame: number[];
+  beatTimesSeconds: number[];
+  onsetTimesSeconds: number[];
+  frames: Array<{
+    frameIndex: number;
+    timeSec: number;
+    rms: number;
+    zcr: number;
+    lowBand: number;
+    midBand: number;
+    highBand: number;
+    mouthOpen: number;
+  }>;
+}
+
+export interface LayoutLintIssue {
+  severity: 'error' | 'warning';
+  code:
+    | 'TEXT_OVERFLOW'
+    | 'SAFE_MARGIN_CLIP'
+    | 'CAPTION_HEAD_COLLISION'
+    | 'FACE_OCCLUSION'
+    | 'LOW_CONTRAST'
+    | 'SILENT_AUDIO'
+    | 'CLIPPED_AUDIO';
+  layerId: string;
+  timeSec: number;
+  message: string;
+}
+
+export interface LayoutLintReport {
+  ok: boolean;
+  checkedTimestampsSec: number[];
+  elapsedMs: number;
+  issues: LayoutLintIssue[];
+}
+
+export interface HardwareEncoderProbeResult {
+  codec: string;
+  isHardware: boolean;
+  probeTested: string[];
 }
 
 function resolveProjectAudioTracks(project: KinetaProject, sceneDir: string): ResolvedAudioTrack[] {
@@ -190,6 +265,7 @@ function resolveProjectAudioTracks(project: KinetaProject, sceneDir: string): Re
         duckUnderTrackId: trk.duckUnderTrackId,
         duckDb: trk.duckDb,
         reverb: trk.reverb,
+        masterPreset: trk.masterPreset,
       });
     }
   }
@@ -253,14 +329,642 @@ async function isBinaryOnPath(binary: string, args: string[] = ['--version']): P
   }
 }
 
-async function renderVideoNodeFfmpeg(
+let cachedHwEncoderPromise: Promise<HardwareEncoderProbeResult> | null = null;
+
+export async function probeAvailableHardwareEncoder(): Promise<HardwareEncoderProbeResult> {
+  if (cachedHwEncoderPromise) return cachedHwEncoderPromise;
+  cachedHwEncoderPromise = (async () => {
+    const candidates = ['h264_nvenc', 'h264_videotoolbox', 'h264_vaapi'];
+    for (const codec of candidates) {
+      try {
+        await execFileAsync(
+          'ffmpeg',
+          [
+            '-hide_banner',
+            '-loglevel',
+            'error',
+            '-f',
+            'lavfi',
+            '-i',
+            'color=c=black:s=64x64:d=0.04',
+            '-frames:v',
+            '1',
+            '-c:v',
+            codec,
+            '-f',
+            'null',
+            '-',
+          ],
+          { cwd: REPO_ROOT, timeout: 4000 }
+        );
+        return { codec, isHardware: true, probeTested: candidates };
+      } catch {
+        // Hardware encoder unavailable on host; continue probe chain
+      }
+    }
+    return { codec: 'libx264', isHardware: false, probeTested: candidates };
+  })();
+  return cachedHwEncoderPromise;
+}
+
+function buildAudioMasterFilter(preset: AudioMasterPreset | undefined): string {
+  switch (preset) {
+    case 'shorts-punchy':
+      return 'highpass=f=85,equalizer=f=120:t=q:w=1.1:g=2.5,equalizer=f=3200:t=q:w=1.4:g=2.0,acompressor=threshold=-16dB:ratio=3.5:attack=10:release=140,loudnorm=I=-14:TP=-1.0:LRA=8';
+    case 'podcast-clean':
+      return 'highpass=f=90,equalizer=f=220:t=q:w=1.2:g=-2.0,equalizer=f=4500:t=q:w=1.3:g=2.5,acompressor=threshold=-18dB:ratio=3.0:attack=8:release=160,loudnorm=I=-14:TP=-1.0:LRA=8';
+    case 'cinema-warm':
+      return 'highpass=f=45,equalizer=f=140:t=q:w=0.9:g=1.8,equalizer=f=9000:t=q:w=1.0:g=-1.2,acompressor=threshold=-20dB:ratio=2.2:attack=20:release=250,loudnorm=I=-14:TP=-1.0:LRA=8';
+    default:
+      return 'loudnorm=I=-14:TP=-1.0:LRA=8';
+  }
+}
+
+export async function analyzeAudioFileDeterministic(
+  audioPath: string,
+  targetFps = 30
+): Promise<AnalyzedAudioResult> {
+  const analysisSampleRate = 22050;
+  const fps = Math.max(1, Math.min(120, Math.round(targetFps)));
+
+  const pcmBytes = await new Promise<Buffer>((resolve, reject) => {
+    const child = spawn(
+      'ffmpeg',
+      [
+        '-hide_banner',
+        '-nostats',
+        '-i',
+        audioPath,
+        '-vn',
+        '-ac',
+        '1',
+        '-ar',
+        String(analysisSampleRate),
+        '-f',
+        'f32le',
+        'pipe:1',
+      ],
+      { cwd: REPO_ROOT, shell: false, stdio: ['ignore', 'pipe', 'ignore'] }
+    );
+    const chunks: Buffer[] = [];
+    let totalBytes = 0;
+    const maxBytes = analysisSampleRate * 4 * 180;
+    child.stdout.on('data', (chunk: Buffer) => {
+      if (totalBytes < maxBytes) {
+        const take = Math.min(chunk.length, maxBytes - totalBytes);
+        chunks.push(take === chunk.length ? chunk : chunk.subarray(0, take));
+        totalBytes += take;
+      }
+    });
+    child.on('error', reject);
+    child.on('close', (code) => {
+      if (code === 0) resolve(Buffer.concat(chunks));
+      else reject(new Error(`ffmpeg PCM decode exited with code ${code ?? -1}`));
+    });
+  });
+
+  const totalSamples = Math.floor(pcmBytes.length / 4);
+  const durationSec = Number((totalSamples / analysisSampleRate).toFixed(4));
+  const samplesPerFrame = Math.max(1, Math.round(analysisSampleRate / fps));
+  const alphaLow = 1 - Math.exp((-2 * Math.PI * 300) / analysisSampleRate);
+  const alphaMid = 1 - Math.exp((-2 * Math.PI * 2500) / analysisSampleRate);
+
+  const frames: AnalyzedAudioResult['frames'] = [];
+  const rmsByFrame: number[] = [];
+  const zcrByFrame: number[] = [];
+  const peakByFrame: number[] = [];
+  const beatTimesSeconds: number[] = [];
+  const onsetTimesSeconds: number[] = [];
+
+  let lpLow = 0;
+  let lpMid = 0;
+  let prevEnergy = 0;
+  let fluxAvg = 0;
+  let lastBeatSec = -1;
+  let lastOnsetSec = -1;
+  let totalSumSq = 0;
+  let overallPeak = 0;
+
+  for (let f = 0; f * samplesPerFrame < totalSamples; f++) {
+    const startSample = f * samplesPerFrame;
+    const endSample = Math.min(totalSamples, startSample + samplesPerFrame);
+    const count = Math.max(1, endSample - startSample);
+    let sumSq = 0;
+    let sumLowSq = 0;
+    let sumMidSq = 0;
+    let sumHighSq = 0;
+    let framePeak = 0;
+    let zeroCrossings = 0;
+    let prevX = startSample > 0 ? pcmBytes.readFloatLE((startSample - 1) * 4) : 0;
+
+    for (let s = startSample; s < endSample; s++) {
+      const x = pcmBytes.readFloatLE(s * 4);
+      const ax = Math.abs(x);
+      if (ax > framePeak) framePeak = ax;
+      if (ax > overallPeak) overallPeak = ax;
+      if ((x >= 0 && prevX < 0) || (x < 0 && prevX >= 0)) {
+        zeroCrossings++;
+      }
+      prevX = x;
+
+      lpLow += alphaLow * (x - lpLow);
+      lpMid += alphaMid * (x - lpMid);
+      const mid = lpMid - lpLow;
+      const high = x - lpMid;
+      sumSq += x * x;
+      sumLowSq += lpLow * lpLow;
+      sumMidSq += mid * mid;
+      sumHighSq += high * high;
+    }
+
+    totalSumSq += sumSq;
+    const rms = Math.sqrt(sumSq / count);
+    const zcr = Math.min(1, zeroCrossings / count);
+    const lowBand = Math.sqrt(sumLowSq / count);
+    const midBand = Math.sqrt(sumMidSq / count);
+    const highBand = Math.sqrt(sumHighSq / count);
+    const mouthOpen = Math.min(1, rms * 3.5);
+    const timeSec = Number((f / fps).toFixed(4));
+
+    rmsByFrame.push(Number(rms.toFixed(5)));
+    zcrByFrame.push(Number(zcr.toFixed(5)));
+    peakByFrame.push(Number(framePeak.toFixed(5)));
+    frames.push({
+      frameIndex: f,
+      timeSec,
+      rms: Number(rms.toFixed(5)),
+      zcr: Number(zcr.toFixed(5)),
+      lowBand: Number(lowBand.toFixed(5)),
+      midBand: Number(midBand.toFixed(5)),
+      highBand: Number(highBand.toFixed(5)),
+      mouthOpen: Number(mouthOpen.toFixed(4)),
+    });
+
+    const energy = lowBand * 0.65 + rms * 0.35;
+    const flux = Math.max(0, energy - prevEnergy);
+    fluxAvg = fluxAvg * 0.88 + flux * 0.12;
+    if (flux > Math.max(0.025, fluxAvg * 1.75) && timeSec - lastOnsetSec >= 0.1) {
+      onsetTimesSeconds.push(timeSec);
+      lastOnsetSec = timeSec;
+    }
+    if (flux > Math.max(0.035, fluxAvg * 2.15) && timeSec - lastBeatSec >= 0.22) {
+      beatTimesSeconds.push(timeSec);
+      lastBeatSec = timeSec;
+    }
+    prevEnergy = energy;
+  }
+
+  // Deterministic BPM estimation from median beat interval
+  let bpm = 120;
+  if (beatTimesSeconds.length >= 2) {
+    const intervals: number[] = [];
+    for (let i = 1; i < beatTimesSeconds.length; i++) {
+      const dt = beatTimesSeconds[i] - beatTimesSeconds[i - 1];
+      if (dt >= 0.25 && dt <= 1.5) intervals.push(dt);
+    }
+    if (intervals.length > 0) {
+      intervals.sort((a, b) => a - b);
+      const medianDt = intervals[Math.floor(intervals.length / 2)];
+      bpm = Math.max(60, Math.min(190, Math.round(60 / medianDt)));
+    }
+  }
+
+  const overallRms = totalSamples > 0 ? Math.sqrt(totalSumSq / totalSamples) : 0;
+
+  return {
+    ok: true,
+    audioPath,
+    durationSec,
+    fps,
+    bpm,
+    overallRms: Number(overallRms.toFixed(5)),
+    overallPeak: Number(overallPeak.toFixed(5)),
+    rmsByFrame,
+    zcrByFrame,
+    peakByFrame,
+    beatTimesSeconds,
+    onsetTimesSeconds,
+    frames,
+  };
+}
+
+function quickReadWavRmsAndPeak(filePath: string): { rms: number; peak: number } | null {
+  try {
+    const buf = fs.readFileSync(filePath);
+    if (buf.length < 44) return null;
+    if (buf.toString('ascii', 0, 4) !== 'RIFF' || buf.toString('ascii', 8, 12) !== 'WAVE') {
+      return null;
+    }
+    let offset = 12;
+    let bitsPerSample = 16;
+    let audioFormat = 1;
+    let dataOffset = -1;
+    let dataSize = 0;
+
+    while (offset + 8 <= buf.length) {
+      const chunkId = buf.toString('ascii', offset, offset + 4);
+      const chunkSize = buf.readUInt32LE(offset + 4);
+      if (chunkId === 'fmt ' && chunkSize >= 16 && offset + 24 <= buf.length) {
+        audioFormat = buf.readUInt16LE(offset + 8);
+        bitsPerSample = buf.readUInt16LE(offset + 22);
+      } else if (chunkId === 'data') {
+        dataOffset = offset + 8;
+        dataSize = Math.min(chunkSize, buf.length - dataOffset);
+        break;
+      }
+      offset += 8 + chunkSize + (chunkSize % 2);
+    }
+
+    if (dataOffset < 0 || dataSize <= 0) return null;
+    const stepBytes = bitsPerSample === 32 ? 4 : bitsPerSample === 16 ? 2 : 1;
+    const maxSamples = Math.min(Math.floor(dataSize / stepBytes), 22050 * 20);
+    const stride = Math.max(1, Math.floor(dataSize / stepBytes / Math.max(1, maxSamples)));
+    let sumSq = 0;
+    let peak = 0;
+    let count = 0;
+
+    for (let s = 0; s * stepBytes + stepBytes <= dataSize; s += stride) {
+      const pos = dataOffset + s * stepBytes;
+      let v = 0;
+      if (bitsPerSample === 16) {
+        v = buf.readInt16LE(pos) / 32768;
+      } else if (bitsPerSample === 32 && audioFormat === 3) {
+        v = buf.readFloatLE(pos);
+      } else if (bitsPerSample === 32) {
+        v = buf.readInt32LE(pos) / 2147483648;
+      } else {
+        v = (buf.readUInt8(pos) - 128) / 128;
+      }
+      const av = Math.abs(v);
+      if (av > peak) peak = av;
+      sumSq += v * v;
+      count++;
+    }
+
+    return {
+      rms: count > 0 ? Math.sqrt(sumSq / count) : 0,
+      peak,
+    };
+  } catch {
+    return null;
+  }
+}
+
+function parseHexToSrgb01(hex: string | undefined): [number, number, number] {
+  const clean = (hex ?? '#121214').replace('#', '');
+  if (clean.length >= 6) {
+    return [
+      (parseInt(clean.slice(0, 2), 16) || 0) / 255,
+      (parseInt(clean.slice(2, 4), 16) || 0) / 255,
+      (parseInt(clean.slice(4, 6), 16) || 0) / 255,
+    ];
+  }
+  return [0.07, 0.07, 0.08];
+}
+
+function relativeLuminance(rgb: [number, number, number]): number {
+  const lin = (c: number): number => (c <= 0.03928 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4);
+  return 0.2126 * lin(rgb[0]) + 0.7152 * lin(rgb[1]) + 0.0722 * lin(rgb[2]);
+}
+
+function wcagContrastRatio(fgHex: string, bgHex: string): number {
+  const l1 = relativeLuminance(parseHexToSrgb01(fgHex));
+  const l2 = relativeLuminance(parseHexToSrgb01(bgHex));
+  const lighter = Math.max(l1, l2);
+  const darker = Math.min(l1, l2);
+  return (lighter + 0.05) / (darker + 0.05);
+}
+
+interface ProjectedBox2D {
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+}
+
+function rectIntersectionArea(a: ProjectedBox2D, b: ProjectedBox2D): number {
+  const ix0 = Math.max(a.x, b.x);
+  const iy0 = Math.max(a.y, b.y);
+  const ix1 = Math.min(a.x + a.w, b.x + b.w);
+  const iy1 = Math.min(a.y + a.h, b.y + b.h);
+  if (ix1 <= ix0 || iy1 <= iy0) return 0;
+  return (ix1 - ix0) * (iy1 - iy0);
+}
+
+export function lintKinetaLayout(
   project: KinetaProject,
-  sceneDir: string,
-  outputPath: string,
-  preset: 'standard' | 'low-mem'
-): Promise<{
+  baseDir = REPO_ROOT,
+  sampleTimestampsSec?: number[]
+): LayoutLintReport {
+  const startNs = performance.now();
+  const issues: LayoutLintIssue[] = [];
+  const dedupe = new Set<string>();
+  const pushIssue = (issue: LayoutLintIssue): void => {
+    const key = `${issue.code}:${issue.layerId}`;
+    if (dedupe.has(key)) return;
+    dedupe.add(key);
+    issues.push(issue);
+  };
+
+  const duration = Math.max(0.05, project.canvas.durationSeconds);
+  const fps = Math.max(1, project.canvas.fps);
+  const timestamps =
+    sampleTimestampsSec && sampleTimestampsSec.length > 0
+      ? sampleTimestampsSec.map((t) => Math.max(0, Math.min(duration, t)))
+      : [0, duration * 0.25, duration * 0.5, duration * 0.75, Math.max(0, duration - 0.1)];
+
+  const W = project.canvas.width;
+  const H = project.canvas.height;
+  const safeMarginX = W * 0.05;
+  const safeMarginY = H * 0.05;
+  const safeMaxW = W - safeMarginX * 2;
+  const aspect = W / Math.max(1, H);
+  const rawById = new Map(project.scenes.flatMap((s) => s.layers).map((l) => [l.id, l]));
+
+  for (const tSec of timestamps) {
+    const frameIndex = Math.max(0, Math.min(getTotalFrameCount(project) - 1, Math.round(tSec * fps)));
+    const evFrame = evaluateSceneFrame(project, frameIndex);
+    const view = mat4LookAt(evFrame.camera.position, evFrame.camera.target, [0, 1, 0]);
+    const proj = mat4Perspective(evFrame.camera.fov, aspect, evFrame.camera.near, evFrame.camera.far);
+    const viewProj = mat4Multiply(proj, view);
+
+    const projectToScreen = (p: [number, number, number]): [number, number, number] => {
+      const pt = projectWorldPoint(p, viewProj, W, H);
+      return [pt.x, pt.y, pt.ndcZ];
+    };
+
+    const layerBounds = new Map<string, ProjectedBox2D>();
+    const charHeadCircles: Array<{ layerId: string; cx: number; cy: number; r: number }> = [];
+
+    for (let li = 0; li < evFrame.layers.length; li++) {
+      const ev: EvaluatedLayer = evFrame.layers[li];
+      const [sx, sy] = projectToScreen(ev.position);
+
+      if (ev.kind === '2d') {
+        const l2d = ev.layer as Layer2D;
+        if (l2d.text && l2d.text.content.trim().length > 0) {
+          const fsPx = Math.max(12, Math.round(l2d.text.fontSize * Math.abs(ev.scale[1])));
+          const rawLayer = rawById.get(ev.id);
+          const parentRaw = rawLayer?.parentId ? rawById.get(rawLayer.parentId) : undefined;
+          const maxWidthAllowed =
+            parentRaw && parentRaw.kind === '2.5d'
+              ? Math.max(80, (parentRaw as Layer25D).width * 0.9)
+              : safeMaxW;
+
+          const explicitLines = l2d.text.content.split(/\r?\n/);
+          let longestLineW = 0;
+          for (const line of explicitLines) {
+            longestLineW = Math.max(longestLineW, measureTtfTextWidth(line, fsPx));
+          }
+          const wrappedLines = wrapTextLines(l2d.text.content, fsPx, maxWidthAllowed);
+          const lineHeight = Math.round(fsPx * (l2d.text.lineHeight ?? 1.25));
+          const totalTextH = wrappedLines.length * lineHeight;
+          const align = l2d.text.align ?? 'center';
+          const boxW = Math.min(longestLineW, maxWidthAllowed);
+          const boxX =
+            align === 'center' ? sx - boxW * 0.5 : align === 'right' ? sx - boxW : sx;
+          const boxY = sy - totalTextH * 0.5;
+          layerBounds.set(ev.id, { x: boxX, y: boxY, w: boxW, h: totalTextH });
+
+          if (longestLineW > maxWidthAllowed * 1.04) {
+            pushIssue({
+              severity: 'warning',
+              code: 'TEXT_OVERFLOW',
+              layerId: ev.id,
+              timeSec: Number(tSec.toFixed(2)),
+              message: `Text "${l2d.text.content.slice(0, 28)}" measures ${Math.round(longestLineW)}px wide, exceeding ${Math.round(maxWidthAllowed)}px container/safe width.`,
+            });
+          }
+
+          if (
+            boxX < safeMarginX * 0.5 ||
+            boxX + longestLineW > W - safeMarginX * 0.5 ||
+            boxY < safeMarginY * 0.5 ||
+            boxY + totalTextH > H - safeMarginY * 0.5
+          ) {
+            pushIssue({
+              severity: 'warning',
+              code: 'SAFE_MARGIN_CLIP',
+              layerId: ev.id,
+              timeSec: Number(tSec.toFixed(2)),
+              message: `2D text layer '${ev.id}' extends outside the 5% canvas safe margins.`,
+            });
+          }
+
+          const bgHex =
+            parentRaw && parentRaw.kind === '2.5d' && (parentRaw as Layer25D).glass?.tint
+              ? (parentRaw as Layer25D).glass!.tint
+              : evFrame.backgroundColor;
+          const ratio = wcagContrastRatio(l2d.text.color, bgHex);
+          if (ratio < 4.5) {
+            pushIssue({
+              severity: ratio < 3.0 ? 'error' : 'warning',
+              code: 'LOW_CONTRAST',
+              layerId: ev.id,
+              timeSec: Number(tSec.toFixed(2)),
+              message: `Low WCAG contrast ratio ${ratio.toFixed(2)}:1 between text '${l2d.text.color}' and background '${bgHex}' (recommended >= 4.5:1).`,
+            });
+          }
+        } else if (l2d.vector) {
+          const vw = (l2d.vector.width ?? (l2d.vector.radius ?? 60) * 2) * Math.abs(ev.scale[0]);
+          const vh = (l2d.vector.height ?? (l2d.vector.radius ?? 60) * 2) * Math.abs(ev.scale[1]);
+          layerBounds.set(ev.id, { x: sx - vw * 0.5, y: sy - vh * 0.5, w: vw, h: vh });
+        }
+      } else if (ev.kind === '2.5d') {
+        const l25 = ev.layer as Layer25D;
+        const cw = l25.width * Math.abs(ev.scale[0]);
+        const ch = l25.height * Math.abs(ev.scale[1]);
+        const cardBox = { x: sx - cw * 0.5, y: sy - ch * 0.5, w: cw, h: ch };
+        layerBounds.set(ev.id, cardBox);
+
+        if (
+          cardBox.x < safeMarginX * 0.5 ||
+          cardBox.x + cw > W - safeMarginX * 0.5 ||
+          cardBox.y < safeMarginY * 0.5 ||
+          cardBox.y + ch > H - safeMarginY * 0.5
+        ) {
+          pushIssue({
+            severity: 'warning',
+            code: 'SAFE_MARGIN_CLIP',
+            layerId: ev.id,
+            timeSec: Number(tSec.toFixed(2)),
+            message: `2.5D panel '${ev.id}' extends past the 5% safe margins.`,
+          });
+        }
+
+        const cardBg = l25.glass?.tint ?? evFrame.backgroundColor;
+        if (l25.title) {
+          const titleW = measureTtfTextWidth(l25.title, 20);
+          if (titleW > cw * 0.92) {
+            pushIssue({
+              severity: 'warning',
+              code: 'TEXT_OVERFLOW',
+              layerId: ev.id,
+              timeSec: Number(tSec.toFixed(2)),
+              message: `2.5D card title "${l25.title.slice(0, 26)}" (${Math.round(titleW)}px) overflows card width (${Math.round(cw * 0.92)}px).`,
+            });
+          }
+          const ratio = wcagContrastRatio('#F5F5F0', cardBg);
+          if (ratio < 4.5 && (l25.glass?.opacity ?? 0.3) > 0.55) {
+            pushIssue({
+              severity: 'warning',
+              code: 'LOW_CONTRAST',
+              layerId: ev.id,
+              timeSec: Number(tSec.toFixed(2)),
+              message: `Card title contrast ${ratio.toFixed(2)}:1 against tint '${cardBg}' is below 4.5:1.`,
+            });
+          }
+        }
+      } else if (ev.kind === 'characterRig' || (ev.kind === '2.7d' && 'rig' in ev.layer && ev.layer.rig)) {
+        const rigW = ((ev.layer as CharacterRigLayer).width ?? 220) * Math.abs(ev.scale[0]);
+        const rigH = ((ev.layer as CharacterRigLayer).height ?? 320) * Math.abs(ev.scale[1]);
+        const headOffset = ev.characterState?.headLocalOffset ?? [0, rigH * 0.28, 0];
+        const headRadWorld = ev.characterState?.headRadius ?? rigW * 0.22;
+        const headWorld: [number, number, number] = [
+          ev.position[0] + headOffset[0],
+          ev.position[1] + headOffset[1],
+          ev.position[2] + headOffset[2],
+        ];
+        const [hx, hy] = projectToScreen(headWorld);
+        const [hxEdge] = projectToScreen([headWorld[0] + headRadWorld, headWorld[1], headWorld[2]]);
+        const headScreenR = Math.max(18, Math.abs(hxEdge - hx));
+        charHeadCircles.push({ layerId: ev.id, cx: hx, cy: hy, r: headScreenR });
+        layerBounds.set(ev.id, { x: sx - rigW * 0.5, y: sy - rigH * 0.5, w: rigW, h: rigH });
+      }
+    }
+
+    // Face occlusion check: foreground layers drawn after the character covering >= 35% of head box
+    for (const head of charHeadCircles) {
+      const charIdx = evFrame.layers.findIndex((l) => l.id === head.layerId);
+      const headBox: ProjectedBox2D = {
+        x: head.cx - head.r,
+        y: head.cy - head.r,
+        w: head.r * 2,
+        h: head.r * 2,
+      };
+      const headArea = Math.max(1, headBox.w * headBox.h);
+      for (let fi = charIdx + 1; fi < evFrame.layers.length; fi++) {
+        const fg = evFrame.layers[fi];
+        if (fg.opacity < 0.2) continue;
+        const fgBox = layerBounds.get(fg.id);
+        if (!fgBox) continue;
+        const overlapRatio = rectIntersectionArea(headBox, fgBox) / headArea;
+        if (overlapRatio >= 0.35) {
+          pushIssue({
+            severity: 'error',
+            code: 'FACE_OCCLUSION',
+            layerId: head.layerId,
+            timeSec: Number(tSec.toFixed(2)),
+            message: `Foreground layer '${fg.id}' occludes ${Math.round(overlapRatio * 100)}% of character '${head.layerId}' head area.`,
+          });
+        }
+      }
+    }
+
+    // Caption vs character head collision + caption contrast
+    if (evFrame.activeCaption && evFrame.activeCaption.words.length > 0) {
+      const cap = evFrame.activeCaption;
+      const capText = cap.words.map((w) => w.word).join(' ');
+      const capFs = Math.max(16, cap.fontSize);
+      const capW = Math.min(W * 0.9, measureTtfTextWidth(capText, capFs) + 32);
+      const capH = capFs * 1.65;
+      const capCy = H * cap.positionY;
+      const capBox: ProjectedBox2D = {
+        x: W * 0.5 - capW * 0.5,
+        y: capCy - capH * 0.5,
+        w: capW,
+        h: capH,
+      };
+
+      for (const head of charHeadCircles) {
+        const headBox: ProjectedBox2D = {
+          x: head.cx - head.r,
+          y: head.cy - head.r,
+          w: head.r * 2,
+          h: head.r * 2,
+        };
+        if (rectIntersectionArea(capBox, headBox) > 0) {
+          pushIssue({
+            severity: 'error',
+            code: 'CAPTION_HEAD_COLLISION',
+            layerId: head.layerId,
+            timeSec: Number(tSec.toFixed(2)),
+            message: `Active caption band (y=${(cap.positionY * 100).toFixed(0)}%) overlaps character '${head.layerId}' head bounding circle.`,
+          });
+        }
+      }
+
+      const capBg = cap.style === 'editorial-box' || cap.style === 'subtitle-rail' ? '#121216' : evFrame.backgroundColor;
+      const capRatio = wcagContrastRatio(cap.highlightColor, capBg);
+      if (capRatio < 4.5) {
+        pushIssue({
+          severity: 'warning',
+          code: 'LOW_CONTRAST',
+          layerId: 'captions',
+          timeSec: Number(tSec.toFixed(2)),
+          message: `Caption highlight '${cap.highlightColor}' has contrast ${capRatio.toFixed(2)}:1 against '${capBg}' (< 4.5:1).`,
+        });
+      }
+    }
+  }
+
+  // Audio RMS / clipping check (<2ms WAV scan)
+  const audioTracks = [...(project.audioTracks ?? []), ...(project.audio ?? [])];
+  for (const trk of audioTracks) {
+    if (!trk.src) continue;
+    const resolved = resolveProjectPath(trk.src, baseDir);
+    if (!fs.existsSync(resolved) || !fs.statSync(resolved).isFile()) continue;
+    if (resolved.toLowerCase().endsWith('.wav')) {
+      const stats = quickReadWavRmsAndPeak(resolved);
+      if (stats) {
+        if (stats.rms < 0.002) {
+          pushIssue({
+            severity: 'warning',
+            code: 'SILENT_AUDIO',
+            layerId: trk.id,
+            timeSec: trk.startSec ?? 0,
+            message: `Audio track '${trk.id}' appears nearly silent (RMS=${stats.rms.toFixed(5)} < 0.002).`,
+          });
+        }
+        if (stats.peak >= 0.99) {
+          pushIssue({
+            severity: 'warning',
+            code: 'CLIPPED_AUDIO',
+            layerId: trk.id,
+            timeSec: trk.startSec ?? 0,
+            message: `Audio track '${trk.id}' reaches peak=${stats.peak.toFixed(3)} (>= 0.99 clipping risk).`,
+          });
+        }
+      }
+    }
+  }
+
+  return {
+    ok: !issues.some((i) => i.severity === 'error'),
+    checkedTimestampsSec: timestamps.map((t) => Number(t.toFixed(3))),
+    elapsedMs: Number((performance.now() - startNs).toFixed(2)),
+    issues,
+  };
+}
+
+export interface RenderVideoOptions {
+  preset?: 'standard' | 'low-mem';
+  proxyScale?: number;
+  fpsOverride?: number;
+  workers?: number;
+  renderPass?: RenderPassMode;
+  useCache?: boolean;
+  cacheDir?: string;
+}
+
+export interface RenderVideoSummary {
   ok: true;
-  engineUsed: 'node-fallback';
+  engineUsed: 'node-parallel' | 'node-single';
+  videoEncoder: string;
+  isHardwareEncoder: boolean;
+  workersUsed: number;
+  cacheHits: number;
+  cacheMisses: number;
   outputPath: string;
   totalFrames: number;
   durationSec: number;
@@ -268,16 +972,65 @@ async function renderVideoNodeFfmpeg(
   height: number;
   fps: number;
   audioTracksMuxed: number;
-}> {
+}
+
+export async function renderVideoNodeFfmpeg(
+  project: KinetaProject,
+  sceneDir: string,
+  outputPath: string,
+  presetOrOpts: 'standard' | 'low-mem' | RenderVideoOptions = 'standard'
+): Promise<RenderVideoSummary> {
+  const opts: RenderVideoOptions =
+    typeof presetOrOpts === 'string' ? { preset: presetOrOpts } : presetOrOpts;
+  const preset = opts.preset === 'low-mem' ? 'low-mem' : 'standard';
+  const proxyScale = Math.max(0.1, Math.min(1, opts.proxyScale ?? 1));
+  const fps = Math.max(1, Math.min(120, Math.round(opts.fpsOverride ?? project.canvas.fps)));
+  const renderPass = opts.renderPass ?? 'beauty';
+  const effectiveProject: KinetaProject =
+    fps === project.canvas.fps
+      ? project
+      : { ...project, canvas: { ...project.canvas, fps } };
+
   const absOut = resolveProjectPath(outputPath, REPO_ROOT);
   fs.mkdirSync(path.dirname(absOut), { recursive: true });
 
-  const totalFrames = getTotalFrameCount(project);
-  const fps = Math.max(1, project.canvas.fps);
-  const firstFrame = renderHeadlessPreviewRgba(project, 0, project.canvas.width);
-  const width = firstFrame.width;
-  const height = firstFrame.height;
-  const muxTracks = resolveProjectAudioTracks(project, sceneDir);
+  const totalFrames = getTotalFrameCount(effectiveProject);
+  const width = Math.max(64, Math.min(3840, Math.round((effectiveProject.canvas.width * proxyScale) / 2) * 2));
+  const height = Math.max(64, Math.min(3840, Math.round((effectiveProject.canvas.height * proxyScale) / 2) * 2));
+
+  const muxTracks = resolveProjectAudioTracks(effectiveProject, sceneDir);
+  const hwProbe = await probeAvailableHardwareEncoder();
+
+  // Pre-analyze audio tracks when character lipSync or audioRms bindings exist
+  const needsAudioFeatures =
+    effectiveProject.reactiveBindings?.some((b) => b.source === 'audioRms') ||
+    effectiveProject.scenes.some((s) =>
+      s.layers.some((l) => l.kind === 'characterRig' && Boolean((l as CharacterRigLayer).lipSyncTrackId))
+    );
+  const audioFeaturesByTrack: Record<string, AudioFrameFeatures> = {};
+  if (needsAudioFeatures && muxTracks.length > 0) {
+    for (const trk of muxTracks) {
+      try {
+        const analyzed = await analyzeAudioFileDeterministic(trk.path, fps);
+        audioFeaturesByTrack[trk.id] = {
+          rmsByFrame: analyzed.rmsByFrame,
+          zcrByFrame: analyzed.zcrByFrame,
+        };
+      } catch {
+        // Ignore decode failure on synthetic/missing test audio
+      }
+    }
+  }
+
+  // Pre-bake deterministic physics timeline once for lock-free O(1) worker lookup
+  const bakedPhysics: BakedPhysicsTimeline | undefined = effectiveProject.physics?.enabled
+    ? bakePhysicsTimeline(effectiveProject, totalFrames)
+    : undefined;
+
+  const useCache = opts.useCache ?? true;
+  const cacheDir = useCache ? path.resolve(REPO_ROOT, opts.cacheDir ?? '.kineta-cache') : undefined;
+  const projectCacheId = computeProjectCacheId(effectiveProject);
+  const assetFingerprints = collectAssetFingerprints(effectiveProject, sceneDir);
 
   const ffmpegArgs: string[] = [
     '-y',
@@ -297,16 +1050,21 @@ async function renderVideoNodeFfmpeg(
     ffmpegArgs.push('-i', track.path);
   }
 
-  ffmpegArgs.push(
-    '-c:v',
-    'libx264',
-    '-preset',
-    preset === 'low-mem' ? 'ultrafast' : 'medium',
-    '-pix_fmt',
-    'yuv420p',
-    '-movflags',
-    '+faststart'
-  );
+  if (hwProbe.isHardware) {
+    ffmpegArgs.push('-c:v', hwProbe.codec);
+  } else {
+    ffmpegArgs.push(
+      '-c:v',
+      'libx264',
+      '-preset',
+      preset === 'low-mem' ? 'ultrafast' : 'veryfast',
+      '-crf',
+      preset === 'low-mem' ? '20' : '18',
+      '-threads',
+      '0'
+    );
+  }
+  ffmpegArgs.push('-pix_fmt', 'yuv420p', '-movflags', '+faststart');
 
   if (muxTracks.length > 0) {
     const idToIdx = new Map<string, number>();
@@ -328,7 +1086,7 @@ async function renderVideoNodeFfmpeg(
     for (let idx = 0; idx < muxTracks.length; idx++) {
       const trk = muxTracks[idx];
       const inputIdx = idx + 1;
-      const ops = buildTrackFilterOps(trk, project.canvas.durationSeconds);
+      const ops = buildTrackFilterOps(trk, effectiveProject.canvas.durationSeconds);
       const consumers = scConsumers[idx];
       if (consumers.length === 0) {
         const lbl = `a${idx}_main`;
@@ -365,11 +1123,17 @@ async function renderVideoNodeFfmpeg(
       }
     }
 
+    const activeMasterPreset: AudioMasterPreset =
+      effectiveProject.audioMasterPreset ??
+      muxTracks.find((t) => t.masterPreset && t.masterPreset !== 'none')?.masterPreset ??
+      'none';
+    const masterFilter = buildAudioMasterFilter(activeMasterPreset);
+
     if (finalLabels.length === 1) {
-      filterParts.push(`${finalLabels[0]}loudnorm=I=-15:TP=-1.5:LRA=9[aout]`);
+      filterParts.push(`${finalLabels[0]}${masterFilter}[aout]`);
     } else {
       filterParts.push(
-        `${finalLabels.join('')}amix=inputs=${finalLabels.length}:duration=longest:dropout_transition=0,loudnorm=I=-15:TP=-1.5:LRA=9[aout]`
+        `${finalLabels.join('')}amix=inputs=${finalLabels.length}:duration=longest:dropout_transition=0,${masterFilter}[aout]`
       );
     }
 
@@ -431,10 +1195,177 @@ async function renderVideoNodeFfmpeg(
       }
     });
 
-  await writeChunk(firstFrame.rgba);
-  for (let f = 1; f < totalFrames; f++) {
-    const { rgba } = renderHeadlessPreviewRgba(project, f, width);
-    await writeChunk(rgba);
+  const requestedWorkers = opts.workers ?? Math.max(1, os.cpus().length - 1);
+  const workersCount = Math.max(1, Math.min(totalFrames, requestedWorkers));
+  let cacheHits = 0;
+  let cacheMisses = 0;
+
+  if (workersCount === 1) {
+    const ctx = createRenderContext(width, height);
+    const frameCache = cacheDir ? new FrameCache(cacheDir) : null;
+    const expectedBytes = width * height * 4;
+
+    for (let f = 0; f < totalFrames; f++) {
+      let rgbaOut: Uint8Array | null = null;
+      if (frameCache) {
+        const ev = evaluateSceneFrame(effectiveProject, f, {
+          bakedPhysicsTimeline: bakedPhysics,
+          audioFeaturesByTrack,
+        });
+        const frameHash = computeFrameCacheHash(ev, {
+          renderPass,
+          proxyScale,
+          width,
+          height,
+          assetFingerprints,
+        });
+        const cached = frameCache.get(projectCacheId, frameHash, expectedBytes);
+        if (cached) {
+          rgbaOut = new Uint8Array(cached.buffer, cached.byteOffset, cached.byteLength);
+          cacheHits++;
+        } else {
+          const rendered = renderHeadlessPreviewRgba(effectiveProject, f, width, renderPass, {
+            ctx,
+            baseDir: sceneDir,
+            bakedPhysicsTimeline: bakedPhysics,
+            audioFeaturesByTrack,
+          });
+          frameCache.put(
+            projectCacheId,
+            frameHash,
+            new Uint8ClampedArray(rendered.rgba.buffer, rendered.rgba.byteOffset, rendered.rgba.byteLength)
+          );
+          rgbaOut = rendered.rgba;
+          cacheMisses++;
+        }
+      } else {
+        const rendered = renderHeadlessPreviewRgba(effectiveProject, f, width, renderPass, {
+          ctx,
+          baseDir: sceneDir,
+          bakedPhysicsTimeline: bakedPhysics,
+          audioFeaturesByTrack,
+        });
+        rgbaOut = rendered.rgba;
+        cacheMisses++;
+      }
+      await writeChunk(rgbaOut);
+    }
+  } else {
+    const ext = path.extname(__filenameServer) === '.js' ? '.js' : '.ts';
+    const workerScript = path.resolve(__dirnameServer, `renderWorker${ext}`);
+    const filteredExecArgv = process.execArgv.filter((arg, i, arr) => {
+      if (arg === '-e' || arg === '--eval' || arg === '-p' || arg === '--print') return false;
+      if (
+        i > 0 &&
+        (arr[i - 1] === '-e' ||
+          arr[i - 1] === '--eval' ||
+          arr[i - 1] === '-p' ||
+          arr[i - 1] === '--print')
+      ) {
+        return false;
+      }
+      return true;
+    });
+
+    const initData: RenderWorkerInitData = {
+      project: effectiveProject,
+      renderWidth: width,
+      renderHeight: height,
+      proxyScale,
+      renderPass,
+      baseDir: sceneDir,
+      projectCacheId,
+      cacheDir,
+      bakedPhysics,
+      assetFingerprints,
+      audioFeaturesByTrack,
+    };
+
+    const workers: Worker[] = [];
+    for (let wi = 0; wi < workersCount; wi++) {
+      workers.push(
+        new Worker(workerScript, {
+          workerData: initData,
+          execArgv: filteredExecArgv,
+        })
+      );
+    }
+
+    const pendingFrames = new Map<number, Uint8Array>();
+    let nextDispatch = 0;
+    let nextWrite = 0;
+    let inFlight = 0;
+    let writeInProgress = false;
+    let writeError: Error | null = null;
+
+    await new Promise<void>((resolve, reject) => {
+      const terminateAll = () => {
+        for (const w of workers) {
+          try {
+            w.postMessage({ type: 'shutdown' } satisfies RenderWorkerRequest);
+          } catch {
+            // ignore
+          }
+          void w.terminate();
+        }
+      };
+
+      const fail = (err: Error) => {
+        if (!writeError) {
+          writeError = err;
+          terminateAll();
+          reject(err);
+        }
+      };
+
+      const dispatchToWorker = (worker: Worker) => {
+        if (writeError || nextDispatch >= totalFrames) return;
+        // Keep bounded reorder queue <= workersCount * 2 frames to bound RAM
+        if (pendingFrames.size + inFlight >= workersCount * 2 && nextDispatch > nextWrite) {
+          return;
+        }
+        const f = nextDispatch++;
+        inFlight++;
+        worker.postMessage({ type: 'render', jobId: f, frameIndex: f } satisfies RenderWorkerRequest);
+      };
+
+      const flushOrdered = async () => {
+        if (writeInProgress || writeError) return;
+        writeInProgress = true;
+        try {
+          while (pendingFrames.has(nextWrite)) {
+            const buf = pendingFrames.get(nextWrite)!;
+            pendingFrames.delete(nextWrite);
+            await writeChunk(buf);
+            nextWrite++;
+            for (const w of workers) {
+              dispatchToWorker(w);
+            }
+          }
+        } catch (err) {
+          fail(err instanceof Error ? err : new Error(String(err)));
+        } finally {
+          writeInProgress = false;
+          if (!writeError && nextWrite >= totalFrames) {
+            terminateAll();
+            resolve();
+          }
+        }
+      };
+
+      for (const w of workers) {
+        w.on('message', (msg: RenderWorkerResponse) => {
+          inFlight--;
+          if (msg.cacheHit) cacheHits++;
+          else cacheMisses++;
+          pendingFrames.set(msg.frameIndex, msg.rgba);
+          void flushOrdered();
+          dispatchToWorker(w);
+        });
+        w.on('error', (err) => fail(err));
+        dispatchToWorker(w);
+      }
+    });
   }
 
   child.stdin.end();
@@ -442,10 +1373,15 @@ async function renderVideoNodeFfmpeg(
 
   return {
     ok: true,
-    engineUsed: 'node-fallback',
+    engineUsed: workersCount > 1 ? 'node-parallel' : 'node-single',
+    videoEncoder: hwProbe.codec,
+    isHardwareEncoder: hwProbe.isHardware,
+    workersUsed: workersCount,
+    cacheHits,
+    cacheMisses,
     outputPath: absOut,
     totalFrames,
-    durationSec: project.canvas.durationSeconds,
+    durationSec: effectiveProject.canvas.durationSeconds,
     width,
     height,
     fps,
@@ -625,16 +1561,46 @@ export class KinetaMcpServer {
     {
       name: 'kineta_render_video',
       description:
-        'Executes a local deterministic MP4 render (using the Rust kineta binary if available, or pure Node/FFmpeg fallback with audio muxing) and returns structured render metadata.',
+        'Executes a local deterministic MP4 render (auto-routing to compiled Rust kineta binary or multi-core worker_threads Node/FFmpeg renderer with hardware encode + frame cache).',
       inputSchema: {
         type: 'object',
         required: ['scenePath', 'outputPath'],
         properties: {
           scenePath: { type: 'string' },
           outputPath: { type: 'string' },
-          backend: { type: 'string', enum: ['auto', 'webgpu', 'webgl2', 'cpu'] },
+          backend: { type: 'string', enum: ['auto', 'rust', 'js', 'gpu', 'webgpu', 'webgl2', 'cpu'] },
           preset: { type: 'string', enum: ['standard', 'low-mem'] },
+          proxyScale: { type: 'number', minimum: 0.1, maximum: 1 },
+          fpsOverride: { type: 'integer', minimum: 1, maximum: 120 },
+          workers: { type: 'integer', minimum: 1, maximum: 64 },
+          useCache: { type: 'boolean' },
           maxMemoryMb: { type: 'integer', minimum: 128 },
+        },
+      },
+    },
+    {
+      name: 'kineta_analyze_audio',
+      description:
+        'Extracts deterministic per-frame RMS energy, zero-crossing rate (for viseme lip-sync), BPM, beat timestamps, and onset timestamps from a local audio file.',
+      inputSchema: {
+        type: 'object',
+        required: ['audioPath'],
+        properties: {
+          audioPath: { type: 'string' },
+          fps: { type: 'integer', minimum: 1, maximum: 120 },
+        },
+      },
+    },
+    {
+      name: 'kineta_lint_layout',
+      description:
+        'Runs a fast (<100ms) deterministic layout, safe-margin, text overflow, WCAG contrast, caption-vs-head collision, face occlusion, and audio health lint pass across sampled scene timestamps.',
+      inputSchema: {
+        type: 'object',
+        required: ['scene'],
+        properties: {
+          scene: { type: 'object' },
+          sampleTimestamps: { type: 'array', items: { type: 'number', minimum: 0 } },
         },
       },
     },
@@ -645,7 +1611,7 @@ export class KinetaMcpServer {
     },
     {
       name: 'kineta_cache_inspect',
-      description: 'Inspects or prunes the .kineta-cache/ Blake3 delta render cache.',
+      description: 'Inspects or prunes the .kineta-cache/ SHA-256 delta frame cache.',
       inputSchema: {
         type: 'object',
         properties: {
@@ -1451,66 +2417,71 @@ export class KinetaMcpServer {
         const backend = String(args.backend ?? 'auto');
         const preset = args.preset === 'low-mem' ? 'low-mem' : 'standard';
         const maxMemoryMb = Number(args.maxMemoryMb ?? 512);
-        const binPath = path.resolve(REPO_ROOT, 'target/release/kineta');
+        const proxyScale =
+          typeof args.proxyScale === 'number' ? Math.max(0.1, Math.min(1, args.proxyScale)) : 1;
+        const fpsOverride =
+          typeof args.fpsOverride === 'number' ? Math.max(1, Math.round(args.fpsOverride)) : undefined;
+        const workersArg =
+          typeof args.workers === 'number' ? Math.max(1, Math.round(args.workers)) : undefined;
+        const useCache = typeof args.useCache === 'boolean' ? args.useCache : true;
 
-        const hasBin = fs.existsSync(binPath);
-        const hasCargo = hasBin ? false : await isBinaryOnPath('cargo', ['--version']);
+        const rustBinCandidates = [
+          path.resolve(REPO_ROOT, 'crates/kineta-core/target/release/kineta'),
+          path.resolve(REPO_ROOT, 'crates/kineta-core/target/release/kineta-core'),
+          path.resolve(REPO_ROOT, 'target/release/kineta'),
+        ];
+        const binPath = rustBinCandidates.find((p) => fs.existsSync(p) && fs.statSync(p).isFile());
+        const useRustBackend = backend !== 'js';
+        const hasBin = useRustBackend && Boolean(binPath);
+        const hasCargo =
+          useRustBackend && !hasBin && backend === 'rust'
+            ? await isBinaryOnPath('cargo', ['--version'])
+            : false;
 
         if (hasBin || hasCargo) {
-          const cmd = hasBin ? binPath : 'cargo';
+          const cmd = hasBin ? binPath! : 'cargo';
+          const baseRustArgs = [
+            'render',
+            scenePath,
+            '-o',
+            outputPath,
+            '--backend',
+            backend === 'rust' ? 'auto' : backend,
+            '--preset',
+            preset,
+            '--max-memory-mb',
+            String(maxMemoryMb),
+            '--proxy',
+            String(proxyScale),
+            ...(fpsOverride ? ['--fps-override', String(fpsOverride)] : []),
+            '--json',
+          ];
           const cmdArgs = hasBin
-            ? [
-                'render',
-                scenePath,
-                '-o',
-                outputPath,
-                '--backend',
-                backend,
-                '--preset',
-                preset,
-                '--max-memory-mb',
-                String(maxMemoryMb),
-                '--json',
-              ]
-            : [
-                'run',
-                '--release',
-                '--manifest-path',
-                'crates/kineta-core/Cargo.toml',
-                '--',
-                'render',
-                scenePath,
-                '-o',
-                outputPath,
-                '--backend',
-                backend,
-                '--preset',
-                preset,
-                '--max-memory-mb',
-                String(maxMemoryMb),
-                '--json',
-              ];
+            ? baseRustArgs
+            : ['run', '--release', '--manifest-path', 'crates/kineta-core/Cargo.toml', '--', ...baseRustArgs];
 
           try {
             const { stdout } = await execFileAsync(cmd, cmdArgs, { cwd: REPO_ROOT });
             return { content: [{ type: 'text', text: stdout.trim() }] };
           } catch (err) {
-            return {
-              content: [
-                {
-                  type: 'text',
-                  text: JSON.stringify({
-                    ok: false,
-                    error: err instanceof Error ? err.message : 'CLI render failed',
-                  }),
-                },
-              ],
-              isError: true,
-            };
+            if (backend === 'rust') {
+              return {
+                content: [
+                  {
+                    type: 'text',
+                    text: JSON.stringify({
+                      ok: false,
+                      error: err instanceof Error ? err.message : 'Rust CLI render failed',
+                    }),
+                  },
+                ],
+                isError: true,
+              };
+            }
+            // If backend === 'auto', fall through seamlessly to parallel Node renderer
           }
         }
 
-        // Pure Node/TS deterministic fallback via headless rasterizer + FFmpeg stdin pipe
         const absScene = resolveProjectPath(scenePath, REPO_ROOT);
         if (!fs.existsSync(absScene)) {
           return {
@@ -1542,7 +2513,13 @@ export class KinetaMcpServer {
             parsed as KinetaProject,
             path.dirname(absScene),
             outputPath,
-            preset
+            {
+              preset,
+              proxyScale,
+              fpsOverride,
+              workers: workersArg,
+              useCache,
+            }
           );
           return {
             content: [{ type: 'text', text: JSON.stringify(summary, null, 2) }],
@@ -1554,13 +2531,72 @@ export class KinetaMcpServer {
                 type: 'text',
                 text: JSON.stringify({
                   ok: false,
-                  error: err instanceof Error ? err.message : 'Node fallback render failed',
+                  error: err instanceof Error ? err.message : 'Node parallel render failed',
                 }),
               },
             ],
             isError: true,
           };
         }
+      }
+
+      case 'kineta_analyze_audio': {
+        const rawAudioPath = String(args.audioPath ?? '');
+        if (!rawAudioPath) {
+          return {
+            content: [{ type: 'text', text: JSON.stringify({ ok: false, error: 'audioPath is required.' }) }],
+            isError: true,
+          };
+        }
+        const resolved = resolveProjectPath(rawAudioPath, REPO_ROOT);
+        if (!fs.existsSync(resolved) || !fs.statSync(resolved).isFile()) {
+          return {
+            content: [
+              {
+                type: 'text',
+                text: JSON.stringify({ ok: false, error: `Audio file not found: ${resolved}` }),
+              },
+            ],
+            isError: true,
+          };
+        }
+        try {
+          const targetFps = Math.max(1, Math.min(120, Number.isFinite(Number(args.fps)) ? Number(args.fps) : 30));
+          const analysis = await analyzeAudioFileDeterministic(resolved, targetFps);
+          return {
+            content: [{ type: 'text', text: JSON.stringify(analysis, null, 2) }],
+          };
+        } catch (err) {
+          return {
+            content: [
+              {
+                type: 'text',
+                text: JSON.stringify({
+                  ok: false,
+                  error: err instanceof Error ? err.message : 'Audio analysis failed',
+                }),
+              },
+            ],
+            isError: true,
+          };
+        }
+      }
+
+      case 'kineta_lint_layout': {
+        const validation = validateKinetaProject(args.scene);
+        if (!validation.valid) {
+          return {
+            content: [{ type: 'text', text: JSON.stringify(validation, null, 2) }],
+            isError: true,
+          };
+        }
+        const sampleTimestamps = Array.isArray(args.sampleTimestamps)
+          ? (args.sampleTimestamps as unknown[]).map((v) => Number(v)).filter((v) => Number.isFinite(v))
+          : undefined;
+        const report = lintKinetaLayout(args.scene as KinetaProject, REPO_ROOT, sampleTimestamps);
+        return {
+          content: [{ type: 'text', text: JSON.stringify(report, null, 2) }],
+        };
       }
 
       case 'kineta_list_templates': {
@@ -1575,32 +2611,20 @@ export class KinetaMcpServer {
 
       case 'kineta_cache_inspect': {
         const cacheDir = path.resolve(REPO_ROOT, String(args.cacheDir ?? '.kineta-cache'));
-        if (!fs.existsSync(cacheDir)) {
-          return {
-            content: [
-              { type: 'text', text: JSON.stringify({ entries: 0, totalBytes: 0, exists: false }) },
-            ],
-          };
-        }
-        const entries = fs.readdirSync(cacheDir);
-        let totalBytes = 0;
-        for (const f of entries) {
-          const full = path.join(cacheDir, f);
-          const stat = fs.statSync(full);
-          if (stat.isFile()) {
-            totalBytes += stat.size;
-            if (args.clean) fs.unlinkSync(full);
-          }
-        }
+        const cache = new FrameCache(cacheDir);
+        const before = cache.stats();
+        const removed = args.clean ? cache.clean() : 0;
+        const after = args.clean ? cache.stats() : before;
         return {
           content: [
             {
               type: 'text',
               text: JSON.stringify({
-                cacheDir,
-                entries: args.clean ? 0 : entries.length,
+                cacheDir: after.cacheRoot,
+                entries: after.totalEntries,
+                totalBytes: after.totalBytes,
                 cleaned: Boolean(args.clean),
-                totalBytes: args.clean ? 0 : totalBytes,
+                removedEntries: removed,
               }),
             },
           ],

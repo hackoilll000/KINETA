@@ -526,6 +526,85 @@ function rasterizeGlyphContours(
   }
 }
 
+const FALLBACK_FONT_CHAINS = [
+  '/usr/share/fonts/truetype/noto/NotoSans-Bold.ttf',
+  '/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf',
+  '/usr/share/fonts/truetype/noto/NotoSansDevanagari-Regular.ttf',
+  '/usr/share/fonts/truetype/noto/NotoSansArabic-Regular.ttf',
+  '/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc',
+  '/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf',
+];
+
+function findFallbackFontForCodePoint(cp: number): ParsedTtfFont | null {
+  for (const cand of [...DEFAULT_FONT_CANDIDATES, ...FALLBACK_FONT_CHAINS]) {
+    const f = parseTtfFile(cand);
+    if (!f) continue;
+    if (mapCodePointToGlyphId(f, cp) !== 0) return f;
+  }
+  return null;
+}
+
+export function measureTtfTextWidth(
+  text: string,
+  fontSizePx: number,
+  fontPath?: string
+): number {
+  if (!text) return 0;
+  const font = resolveFont(fontPath);
+  if (!font) {
+    const scale = Math.max(1, fontSizePx / 7);
+    return text.length * 6 * scale;
+  }
+  const scale = Math.max(6, fontSizePx) / font.unitsPerEm;
+  let width = 0;
+  for (const ch of text) {
+    const cp = ch.codePointAt(0) ?? 32;
+    const gid = mapCodePointToGlyphId(font, cp);
+    if (gid !== 0 || cp === 32 || cp === 160) {
+      width += getGlyphOutline(font, gid).advanceWidth * scale;
+    } else {
+      const fb = findFallbackFontForCodePoint(cp);
+      if (fb) {
+        const fScale = Math.max(6, fontSizePx) / fb.unitsPerEm;
+        width += getGlyphOutline(fb, mapCodePointToGlyphId(fb, cp)).advanceWidth * fScale;
+      } else {
+        width += fontSizePx * 0.62;
+      }
+    }
+  }
+  return width;
+}
+
+export function wrapTextLines(
+  text: string,
+  fontSizePx: number,
+  maxWidth: number | undefined,
+  fontPath?: string
+): string[] {
+  const rawLines = text.split('\n');
+  if (!maxWidth || maxWidth <= fontSizePx * 1.5) return rawLines;
+  const lines: string[] = [];
+  for (const raw of rawLines) {
+    const words = raw.split(/\s+/).filter((w) => w.length > 0);
+    if (words.length === 0) {
+      lines.push('');
+      continue;
+    }
+    let current = words[0];
+    for (let i = 1; i < words.length; i++) {
+      const candidate = `${current} ${words[i]}`;
+      if (measureTtfTextWidth(candidate, fontSizePx, fontPath) <= maxWidth) {
+        current = candidate;
+      } else {
+        lines.push(current);
+        current = words[i];
+      }
+    }
+    lines.push(current);
+  }
+  return lines;
+}
+
 export function drawTtfText(
   buf: Uint8Array,
   w: number,
@@ -540,67 +619,125 @@ export function drawTtfText(
     fontPath?: string;
     strokeColor?: Rgba;
     strokeWidth?: number;
+    maxWidth?: number;
+    lineHeight?: number;
   }
 ): void {
   if (!text) return;
+  const lines = wrapTextLines(text, fontSizePx, options?.maxWidth, options?.fontPath);
+  const lineH = Math.round(fontSizePx * (options?.lineHeight ?? 1.24));
+  const totalHeightOffset = ((lines.length - 1) * lineH) * 0.5;
   const font = resolveFont(options?.fontPath);
+
   if (!font) {
-    drawBitmapText(buf, w, h, text, anchorX, anchorY, fontSizePx, color, align, options?.strokeColor);
+    lines.forEach((line, idx) => {
+      drawBitmapText(
+        buf,
+        w,
+        h,
+        line,
+        anchorX,
+        anchorY - totalHeightOffset + idx * lineH,
+        fontSizePx,
+        color,
+        align,
+        options?.strokeColor
+      );
+    });
     return;
   }
 
-  const scale = Math.max(6, fontSizePx) / font.unitsPerEm;
-  const glyphs: GlyphOutline[] = [];
-  let totalAdvance = 0;
-  let allMapped = true;
+  const baseScale = Math.max(6, fontSizePx) / font.unitsPerEm;
 
-  for (const ch of text) {
-    const cp = ch.codePointAt(0) ?? 32;
-    const gid = mapCodePointToGlyphId(font, cp);
-    if (gid === 0 && cp !== 32 && cp !== 160) {
-      allMapped = false;
-      break;
-    }
-    const outline = getGlyphOutline(font, gid);
-    glyphs.push(outline);
-    totalAdvance += outline.advanceWidth * scale;
+  interface ShapedGlyph {
+    ch: string;
+    font: ParsedTtfFont | null;
+    outline: GlyphOutline | null;
+    scale: number;
+    advance: number;
   }
 
-  if (!allMapped) {
-    drawBitmapText(buf, w, h, text, anchorX, anchorY, fontSizePx, color, align, options?.strokeColor);
-    return;
-  }
-
-  const startX =
-    align === 'center'
-      ? anchorX - totalAdvance * 0.5
-      : align === 'right'
-        ? anchorX - totalAdvance
-        : anchorX;
-  const baselineY = anchorY + (font.ascender + font.descender) * 0.5 * scale;
-
-  const drawPass = (rgba: Rgba, ox: number, oy: number) => {
-    let penX = startX + ox;
-    for (const g of glyphs) {
-      if (g.contours.length > 0) {
-        rasterizeGlyphContours(buf, w, h, g.contours, penX, baselineY + oy, scale, rgba);
-      }
-      penX += g.advanceWidth * scale;
-    }
-  };
-
-  const strokeCol = options?.strokeColor;
-  if (strokeCol && strokeCol[3] > 0) {
-    const r = Math.max(1, Math.min(4, Math.round(options?.strokeWidth ?? Math.max(1, fontSizePx * 0.08))));
-    for (let dy = -r; dy <= r; dy++) {
-      for (let dx = -r; dx <= r; dx++) {
-        if (dx === 0 && dy === 0) continue;
-        if (dx * dx + dy * dy <= r * r + 1) {
-          drawPass(strokeCol, dx, dy);
+  const shapeLine = (line: string): { glyphs: ShapedGlyph[]; totalAdvance: number } => {
+    const glyphs: ShapedGlyph[] = [];
+    let totalAdvance = 0;
+    for (const ch of line) {
+      const cp = ch.codePointAt(0) ?? 32;
+      const gid = mapCodePointToGlyphId(font, cp);
+      if (gid !== 0 || cp === 32 || cp === 160) {
+        const outline = getGlyphOutline(font, gid);
+        const adv = outline.advanceWidth * baseScale;
+        glyphs.push({ ch, font, outline, scale: baseScale, advance: adv });
+        totalAdvance += adv;
+      } else {
+        const fb = findFallbackFontForCodePoint(cp);
+        if (fb) {
+          const fScale = Math.max(6, fontSizePx) / fb.unitsPerEm;
+          const outline = getGlyphOutline(fb, mapCodePointToGlyphId(fb, cp));
+          const adv = outline.advanceWidth * fScale;
+          glyphs.push({ ch, font: fb, outline, scale: fScale, advance: adv });
+          totalAdvance += adv;
+        } else {
+          const adv = fontSizePx * 0.62;
+          glyphs.push({ ch, font: null, outline: null, scale: 1, advance: adv });
+          totalAdvance += adv;
         }
       }
     }
-  }
+    return { glyphs, totalAdvance };
+  };
 
-  drawPass(color, 0, 0);
+  lines.forEach((line, lineIdx) => {
+    if (!line) return;
+    const { glyphs, totalAdvance } = shapeLine(line);
+    const cy = anchorY - totalHeightOffset + lineIdx * lineH;
+    const startX =
+      align === 'center'
+        ? anchorX - totalAdvance * 0.5
+        : align === 'right'
+          ? anchorX - totalAdvance
+          : anchorX;
+    const baselineY = cy + (font.ascender + font.descender) * 0.5 * baseScale;
+
+    const drawPass = (rgba: Rgba, ox: number, oy: number) => {
+      let penX = startX + ox;
+      for (const g of glyphs) {
+        if (g.outline && g.outline.contours.length > 0) {
+          rasterizeGlyphContours(buf, w, h, g.outline.contours, penX, baselineY + oy, g.scale, rgba);
+        } else if (!g.font) {
+          // Crisp fallback: try 5x7 bitmap or neat outlined replacement glyph box
+          if (/^[\x20-\x7E]$/.test(g.ch)) {
+            drawBitmapText(buf, w, h, g.ch, penX + g.advance * 0.5, cy + oy, fontSizePx, rgba, 'center');
+          } else {
+            const bx = Math.round(penX + g.advance * 0.15);
+            const bw = Math.max(4, Math.round(g.advance * 0.7));
+            const by = Math.round(cy - fontSizePx * 0.4 + oy);
+            const bh = Math.max(5, Math.round(fontSizePx * 0.8));
+            for (let y = by; y <= by + bh; y++) {
+              for (let x = bx; x <= bx + bw; x++) {
+                if (x === bx || x === bx + bw || y === by || y === by + bh) {
+                  blendCoverage(buf, w, h, x, y, rgba, 0.9);
+                }
+              }
+            }
+          }
+        }
+        penX += g.advance;
+      }
+    };
+
+    const strokeCol = options?.strokeColor;
+    if (strokeCol && strokeCol[3] > 0) {
+      const r = Math.max(1, Math.min(4, Math.round(options?.strokeWidth ?? Math.max(1, fontSizePx * 0.08))));
+      for (let dy = -r; dy <= r; dy++) {
+        for (let dx = -r; dx <= r; dx++) {
+          if (dx === 0 && dy === 0) continue;
+          if (dx * dx + dy * dy <= r * r + 1) {
+            drawPass(strokeCol, dx, dy);
+          }
+        }
+      }
+    }
+
+    drawPass(color, 0, 0);
+  });
 }

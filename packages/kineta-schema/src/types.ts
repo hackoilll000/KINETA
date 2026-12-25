@@ -49,6 +49,43 @@ export interface Transform3D {
   anchor?: Vec3;
 }
 
+export type CharacterRigStyle = '2.7d-toon' | '3d-stylized' | 'stickman-3d';
+
+export type CharacterRigExpression =
+  | 'neutral'
+  | 'happy'
+  | 'excited'
+  | 'thinking'
+  | 'surprised'
+  | 'sad'
+  | 'serious'
+  | 'worried'
+  | 'shock';
+
+export type CharacterRigPose =
+  | 'idle'
+  | 'stand'
+  | 'walk'
+  | 'wave'
+  | 'point'
+  | 'celebrate'
+  | 'shrug'
+  | 'typing'
+  | 'shock'
+  | 'drill';
+
+export type CharacterRigAccessory =
+  | 'glasses'
+  | 'hat'
+  | 'headphones'
+  | 'microphone'
+  | 'laptop'
+  | 'coffeeMug'
+  | 'helmet'
+  | 'badge';
+
+export type VisemeType = 'closed' | 'ah' | 'oh' | 'ee';
+
 export interface KeyframePropertyMap {
   position?: Vec3;
   rotation?: Vec3;
@@ -65,8 +102,12 @@ export interface KeyframePropertyMap {
   blendshapes?: Record<string, number>;
   fov?: number;
   focalDistance?: number;
+  focusDistance?: number;
   aperture?: number;
   target?: Vec3;
+  expression?: CharacterRigExpression;
+  pose?: CharacterRigPose;
+  mouthOpen?: number;
 }
 
 export interface LayerKeyframe {
@@ -78,8 +119,16 @@ export interface LayerKeyframe {
 export interface CameraDofConfig {
   enabled: boolean;
   focalDistance: number;
+  focusDistance?: number;
   aperture: number;
   maxBlur: number;
+  maxBlurRadius?: number;
+}
+
+export interface MotionBlurConfig {
+  enabled?: boolean;
+  shutterAngle?: number;
+  samples?: number;
 }
 
 export interface CameraShakeConfig {
@@ -101,6 +150,8 @@ export interface CameraRig {
   followLayerId?: string;
   orbitSpeedDegPerSec?: number;
   dof?: CameraDofConfig;
+  depthOfField?: Partial<CameraDofConfig>;
+  motionBlur?: MotionBlurConfig;
   shake?: CameraShakeConfig;
   keyframes?: LayerKeyframe[];
 }
@@ -124,7 +175,15 @@ export interface LightRig {
 
 export type BlendMode = 'normal' | 'add' | 'screen' | 'multiply';
 
-export type LayerKind = '2d' | '2.5d' | '2.7d' | '3d' | 'particles' | 'volume';
+export type LayerKind =
+  | '2d'
+  | '2.5d'
+  | '2.7d'
+  | '3d'
+  | 'particles'
+  | 'volume'
+  | 'characterRig'
+  | 'video';
 
 export interface LayerMaskConfig {
   targetLayerId: string;
@@ -135,6 +194,7 @@ export interface BaseLayer {
   id: string;
   name: string;
   kind: LayerKind;
+  type?: LayerKind;
   parentId?: string;
   mask?: LayerMaskConfig;
   startSec: number;
@@ -364,17 +424,23 @@ export type ProceduralTextureType =
   | 'marble'
   | 'brick'
   | 'waterRipple'
-  | 'grid';
+  | 'grid'
+  | 'parchment'
+  | 'concrete'
+  | 'fabric'
+  | 'brushedMetal'
+  | 'grass';
 
 export interface ProceduralTextureConfig {
   type: ProceduralTextureType;
-  scale: number;
+  scale?: number;
   octaves?: number;
-  colorA: string;
-  colorB: string;
+  colorA?: string;
+  colorB?: string;
   bumpStrength?: number;
+  uvScale?: number | Vec2;
   speed?: number;
-  seed: number;
+  seed?: number;
 }
 
 export interface Material3DConfig {
@@ -396,7 +462,10 @@ export interface Material3DConfig {
   subsurfaceIntensity?: number;
   ior?: number;
   transmission?: number;
-  proceduralTexture?: ProceduralTextureConfig;
+  albedoMap?: string;
+  uvScale?: number | Vec2;
+  bumpStrength?: number;
+  proceduralTexture?: ProceduralTextureConfig | ProceduralTextureType;
 }
 
 export interface ClothConfig {
@@ -506,13 +575,67 @@ export interface VolumeLayer extends BaseLayer {
   seed: number;
 }
 
+export interface CharacterRigPalette {
+  skin?: string;
+  hair?: string;
+  outfit?: string;
+  accent?: string;
+  ink?: string;
+}
+
+export interface CharacterRigLayer extends BaseLayer {
+  kind: 'characterRig';
+  style: CharacterRigStyle;
+  palette?: CharacterRigPalette;
+  expression?: CharacterRigExpression;
+  pose?: CharacterRigPose;
+  accessories?: CharacterRigAccessory[];
+  autoBlink?: boolean;
+  lipSyncTrackId?: string;
+  mouthOpen?: number;
+  squashStretch?: boolean | number;
+  width?: number;
+  height?: number;
+  seed?: number;
+  skeleton?: SkeletonConfig;
+  blendshapes?: Record<string, number>;
+}
+
+export interface VideoChromaKeyConfig {
+  enabled?: boolean;
+  color: string;
+  similarity?: number;
+  smoothness?: number;
+}
+
+export interface VideoTrackMatteConfig {
+  mode: 'alpha' | 'alphaInverted' | 'luma';
+  matteLayerId?: string;
+}
+
+export interface VideoLayer extends BaseLayer {
+  kind: 'video';
+  src: string;
+  trimStart?: number;
+  trimEnd?: number;
+  playbackRate?: number;
+  loop?: boolean;
+  chromaKey?: VideoChromaKeyConfig;
+  trackMatte?: VideoTrackMatteConfig;
+  width?: number;
+  height?: number;
+  renderAs3DQuad?: boolean;
+}
+
 export type KinetaLayer =
   | Layer2D
   | Layer25D
   | Layer27D
   | Layer3D
   | ParticleLayer
-  | VolumeLayer;
+  | VolumeLayer
+  | CharacterRigLayer
+  | VideoLayer;
 
 export interface AudioMarker {
   timeSec: number;
@@ -520,6 +643,8 @@ export interface AudioMarker {
   word?: string;
   intensity?: number;
 }
+
+export type AudioMasterPreset = 'none' | 'shorts-punchy' | 'podcast-clean' | 'cinema-warm';
 
 export interface AudioTrack {
   id: string;
@@ -536,6 +661,7 @@ export interface AudioTrack {
   duckUnderTrackId?: string;
   duckDb?: number;
   reverb?: number;
+  masterPreset?: AudioMasterPreset;
   markers?: AudioMarker[];
 }
 
@@ -549,9 +675,10 @@ export interface WordTimelineItem {
 }
 
 export interface ReactiveBinding {
-  source: 'beat' | 'wordPop';
+  source: 'beat' | 'wordPop' | 'audioRms';
+  trackId?: string;
   targetLayerId: string;
-  property: 'scale' | 'opacity' | 'emissiveIntensity' | 'cameraShake';
+  property: 'scale' | 'scaleY' | 'opacity' | 'emissiveIntensity' | 'cameraShake' | 'mouthOpen';
   strength: number;
   decaySec?: number;
 }
@@ -596,6 +723,15 @@ export interface ReflectionsConfig {
   roughness?: number;
 }
 
+export interface SsaoConfig {
+  enabled: boolean;
+  radius?: number;
+  intensity?: number;
+  bias?: number;
+  samples?: number;
+  seed?: number;
+}
+
 export interface ColorGradeConfig {
   shadowsRgb?: Vec3;
   midtonesRgb?: Vec3;
@@ -623,6 +759,7 @@ export interface EnvironmentConfig {
   bloom?: BloomConfig;
   godRays?: GodRaysConfig;
   reflections?: ReflectionsConfig;
+  ssao?: SsaoConfig;
   postProcess?: PostProcessConfig;
 }
 
@@ -641,6 +778,25 @@ export interface TimeRemapConfig {
   speedCurve?: TimeRemapSpeedPoint[];
 }
 
+export type SceneTransitionType =
+  | 'cut'
+  | 'crossDissolve'
+  | 'whipPan'
+  | 'zoomThrough'
+  | 'lumaWipe'
+  | 'flashCut'
+  | 'glitchCut';
+
+export type TransitionDirection = 'left' | 'right' | 'up' | 'down';
+
+export interface SceneTransitionConfig {
+  type: SceneTransitionType;
+  durationSeconds?: number;
+  durationSec?: number;
+  direction?: TransitionDirection;
+  easing?: EasingSpec;
+}
+
 export interface KinetaScene {
   id: string;
   name: string;
@@ -651,6 +807,7 @@ export interface KinetaScene {
   camera?: CameraRig;
   lights?: LightRig[];
   timeRemap?: TimeRemapConfig;
+  transitionOut?: SceneTransitionConfig;
   layers: KinetaLayer[];
 }
 
@@ -679,6 +836,9 @@ export interface KinetaProject {
   camera: CameraRig;
   lights: LightRig[];
   environment?: EnvironmentConfig;
+  depthOfField?: Partial<CameraDofConfig>;
+  motionBlur?: MotionBlurConfig;
+  audioMasterPreset?: AudioMasterPreset;
   physics?: PhysicsWorldConfig & { joints?: PhysicsJointConfig[] };
   audio?: AudioTrack[];
   audioTracks?: AudioTrack[];
@@ -748,6 +908,31 @@ export interface EvaluatedVolumeVoxel {
   opacity: number;
 }
 
+export interface EvaluatedCharacterRigState {
+  style: CharacterRigStyle;
+  expression: CharacterRigExpression;
+  pose: CharacterRigPose;
+  palette: Required<CharacterRigPalette>;
+  accessories: CharacterRigAccessory[];
+  blinkAmount: number; // 0 = open, 1 = closed
+  mouthViseme: VisemeType;
+  mouthOpen: number; // 0..1
+  squashScale: Vec3;
+  headLocalOffset: Vec3;
+  headRadius: number;
+}
+
+export interface EvaluatedTransitionState {
+  type: SceneTransitionType;
+  progress: number; // 0..1
+  easedProgress: number; // 0..1
+  direction: TransitionDirection;
+  outgoingSceneIndex: number;
+  incomingSceneIndex: number;
+  outgoingSceneId: string;
+  incomingSceneId: string;
+}
+
 export interface EvaluatedCaptionWord {
   word: string;
   active: boolean;
@@ -790,6 +975,8 @@ export interface EvaluatedLayer {
   evaluatedBones?: EvaluatedBoneState[];
   volumeVoxels?: EvaluatedVolumeVoxel[];
   volumeHash?: string;
+  characterState?: EvaluatedCharacterRigState;
+  videoSourceTimeSec?: number;
   chartProgress?: number;
   codeRevealProgress?: number;
   cameraDistance: number;
@@ -804,6 +991,7 @@ export interface EvaluatedEnvironment {
   bloom: BloomConfig;
   godRays: GodRaysConfig;
   reflections: ReflectionsConfig;
+  ssao?: SsaoConfig;
   postProcess: PostProcessConfig;
 }
 
@@ -820,7 +1008,10 @@ export interface EvaluatedFrame {
   environment: EvaluatedEnvironment;
   activeSceneId: string;
   activeSceneName: string;
+  activeSceneIndex?: number;
   camera: EvaluatedCamera;
+  motionBlur?: MotionBlurConfig;
+  activeTransition?: EvaluatedTransitionState;
   lights: LightRig[];
   layers: EvaluatedLayer[];
   activeMarkers: Array<{ trackId: string; label: string; word?: string; intensity: number }>;

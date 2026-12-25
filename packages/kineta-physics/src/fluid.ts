@@ -530,3 +530,78 @@ export function sampleFluidVolumeVoxels(
 export function clearFluidSnapshotCache(): void {
   fluidCache.clear();
 }
+
+export interface BakedFluidTimeline {
+  fps: number;
+  totalFrames: number;
+  gridSize: number;
+  uByFrame: Float32Array;
+  vByFrame: Float32Array;
+  densityByFrame: Float32Array;
+  temperatureByFrame: Float32Array;
+  stateHashes: string[];
+}
+
+export function bakeFluidTimeline(
+  cfg: FluidSimulationConfig,
+  totalFrames: number,
+  fps: number
+): BakedFluidTimeline {
+  const safeFrames = Math.max(1, Math.floor(totalFrames));
+  const safeFps = Math.max(1, fps);
+  const first = simulateFluidUpToFrame(cfg, 0, safeFps);
+  const cellCount = first.gridSize * first.gridSize;
+  const uByFrame = new Float32Array(safeFrames * cellCount);
+  const vByFrame = new Float32Array(safeFrames * cellCount);
+  const densityByFrame = new Float32Array(safeFrames * cellCount);
+  const temperatureByFrame = new Float32Array(safeFrames * cellCount);
+  const stateHashes: string[] = new Array(safeFrames);
+
+  uByFrame.set(first.u, 0);
+  vByFrame.set(first.v, 0);
+  densityByFrame.set(first.density, 0);
+  temperatureByFrame.set(first.temperature, 0);
+  stateHashes[0] = first.stateHash;
+
+  for (let f = 1; f < safeFrames; f++) {
+    const s = simulateFluidUpToFrame(cfg, f, safeFps);
+    const off = f * cellCount;
+    uByFrame.set(s.u, off);
+    vByFrame.set(s.v, off);
+    densityByFrame.set(s.density, off);
+    temperatureByFrame.set(s.temperature, off);
+    stateHashes[f] = s.stateHash;
+  }
+
+  return {
+    fps: safeFps,
+    totalFrames: safeFrames,
+    gridSize: first.gridSize,
+    uByFrame,
+    vByFrame,
+    densityByFrame,
+    temperatureByFrame,
+    stateHashes,
+  };
+}
+
+export function lookupBakedFluidFrame(
+  baked: BakedFluidTimeline,
+  frameIndex: number
+): FluidGridState {
+  const f = Math.max(0, Math.min(baked.totalFrames - 1, Math.floor(frameIndex)));
+  const cellCount = baked.gridSize * baked.gridSize;
+  const off = f * cellCount;
+  const density = baked.densityByFrame.subarray(off, off + cellCount);
+  const temperature = baked.temperatureByFrame.subarray(off, off + cellCount);
+  return {
+    frameIndex: f,
+    timeSec: f / baked.fps,
+    gridSize: baked.gridSize,
+    u: baked.uByFrame.subarray(off, off + cellCount),
+    v: baked.vByFrame.subarray(off, off + cellCount),
+    density,
+    temperature,
+    stateHash: baked.stateHashes[f] ?? computeFluidHash(f, f / baked.fps, density, temperature),
+  };
+}

@@ -4,6 +4,7 @@ import type {
   Layer3D,
   Mesh3DType,
   ProceduralTextureConfig,
+  ProceduralTextureType,
   Vec3,
 } from '@kineta/schema';
 import { resolveCachedOrInlineGltf } from './gltfLoader';
@@ -326,17 +327,47 @@ export function worley3D(x: number, y: number, z: number, seed: number): number 
   return Math.min(1, minD);
 }
 
+const PROCEDURAL_DEFAULTS: Record<string, { colorA: string; colorB: string; scale: number; bump: number }> = {
+  parchment: { colorA: '#D8C7A4', colorB: '#F2E7CF', scale: 0.04, bump: 0.3 },
+  concrete: { colorA: '#646A73', colorB: '#959BA4', scale: 0.06, bump: 0.45 },
+  fabric: { colorA: '#243044', colorB: '#4A5E7A', scale: 0.18, bump: 0.35 },
+  brushedMetal: { colorA: '#8B939E', colorB: '#D0D6DF', scale: 0.09, bump: 0.28 },
+  grass: { colorA: '#234D20', colorB: '#4F8F3D', scale: 0.12, bump: 0.4 },
+};
+
+function normalizeProceduralCfg(
+  spec: ProceduralTextureConfig | ProceduralTextureType,
+  uvScale?: number,
+  bumpOverride?: number
+): Required<Pick<ProceduralTextureConfig, 'type' | 'scale' | 'octaves' | 'colorA' | 'colorB' | 'bumpStrength' | 'speed' | 'seed'>> {
+  const cfgObj: ProceduralTextureConfig =
+    typeof spec === 'string' ? { type: spec } : spec;
+  const presetDef = PROCEDURAL_DEFAULTS[cfgObj.type];
+  return {
+    type: cfgObj.type,
+    scale: (cfgObj.scale ?? presetDef?.scale ?? 0.05) * (uvScale ?? 1),
+    octaves: cfgObj.octaves ?? 4,
+    colorA: cfgObj.colorA ?? presetDef?.colorA ?? '#262B36',
+    colorB: cfgObj.colorB ?? presetDef?.colorB ?? '#B0B9C8',
+    bumpStrength: bumpOverride ?? cfgObj.bumpStrength ?? presetDef?.bump ?? 0,
+    speed: cfgObj.speed ?? 0,
+    seed: cfgObj.seed ?? 11,
+  };
+}
+
 export function sampleProceduralScalar3D(
   worldPos: Vec3,
-  cfg: ProceduralTextureConfig,
-  timeSec: number
+  spec: ProceduralTextureConfig | ProceduralTextureType,
+  timeSec: number,
+  uvScale?: number
 ): number {
+  const cfg = normalizeProceduralCfg(spec, uvScale);
   const s = cfg.scale;
-  const tOff = (cfg.speed ?? 0) * timeSec;
+  const tOff = cfg.speed * timeSec;
   const px = worldPos[0] * s;
   const py = worldPos[1] * s;
   const pz = worldPos[2] * s;
-  const oct = cfg.octaves ?? 4;
+  const oct = cfg.octaves;
 
   switch (cfg.type) {
     case 'perlin':
@@ -371,15 +402,42 @@ export function sampleProceduralScalar3D(
       const gz = Math.abs((((pz % 1) + 1) % 1) - 0.5);
       return gx > 0.44 || gz > 0.44 ? 0.95 : 0.15;
     }
+    case 'parchment': {
+      const n1 = fbm3D(px, py, pz, cfg.seed, oct);
+      const grain = fbm3D(px * 4.5, py * 4.5, pz * 4.5, cfg.seed + 53, 2);
+      return Math.max(0, Math.min(1, n1 * 0.72 + grain * 0.28));
+    }
+    case 'concrete': {
+      const base = fbm3D(px * 1.4, py * 1.4, pz * 1.4, cfg.seed, oct);
+      const pits = worley3D(px * 3.2, py * 3.2, pz * 3.2, cfg.seed + 19);
+      return Math.max(0, Math.min(1, base * 0.65 + (1 - pits) * 0.35));
+    }
+    case 'fabric': {
+      const warp = Math.sin(px * 14.0) * 0.5 + 0.5;
+      const weft = Math.sin(pz * 14.0 + py * 4.0) * 0.5 + 0.5;
+      const weave = 0.5 * (warp + weft) * (0.8 + 0.2 * noise3D(px * 2, py * 2, pz * 2, cfg.seed));
+      return Math.max(0, Math.min(1, weave));
+    }
+    case 'brushedMetal': {
+      const streak = fbm3D(px * 0.18, py * 6.5, pz * 0.18, cfg.seed, 3);
+      return Math.max(0, Math.min(1, 0.25 + streak * 0.75));
+    }
+    case 'grass': {
+      const blades = noise3D(px * 7.5, py * 2.0, pz * 7.5, cfg.seed);
+      const patch = fbm3D(px * 0.6, py * 0.6, pz * 0.6, cfg.seed + 41, 3);
+      return Math.max(0, Math.min(1, blades * 0.55 + patch * 0.45));
+    }
   }
 }
 
 export function evaluateProceduralTextureColor3D(
   worldPos: Vec3,
-  cfg: ProceduralTextureConfig,
-  timeSec: number
+  spec: ProceduralTextureConfig | ProceduralTextureType,
+  timeSec: number,
+  uvScale?: number
 ): [number, number, number] {
-  const f = sampleProceduralScalar3D(worldPos, cfg, timeSec);
+  const cfg = normalizeProceduralCfg(spec, uvScale);
+  const f = sampleProceduralScalar3D(worldPos, spec, timeSec, uvScale);
   const cA = parseColorRgb01(cfg.colorA);
   const cB = parseColorRgb01(cfg.colorB);
   return [
@@ -392,16 +450,19 @@ export function evaluateProceduralTextureColor3D(
 export function evaluateProceduralBumpNormal3D(
   worldPos: Vec3,
   normal: Vec3,
-  cfg: ProceduralTextureConfig,
-  timeSec: number
+  spec: ProceduralTextureConfig | ProceduralTextureType,
+  timeSec: number,
+  bumpStrengthOverride?: number,
+  uvScale?: number
 ): Vec3 {
-  const strength = cfg.bumpStrength ?? 0;
+  const cfg = normalizeProceduralCfg(spec, uvScale, bumpStrengthOverride);
+  const strength = cfg.bumpStrength;
   if (strength <= 0.001) return normal;
   const eps = 1.5;
-  const h0 = sampleProceduralScalar3D(worldPos, cfg, timeSec);
-  const hx = sampleProceduralScalar3D([worldPos[0] + eps, worldPos[1], worldPos[2]], cfg, timeSec);
-  const hy = sampleProceduralScalar3D([worldPos[0], worldPos[1] + eps, worldPos[2]], cfg, timeSec);
-  const hz = sampleProceduralScalar3D([worldPos[0], worldPos[1], worldPos[2] + eps], cfg, timeSec);
+  const h0 = sampleProceduralScalar3D(worldPos, spec, timeSec, uvScale);
+  const hx = sampleProceduralScalar3D([worldPos[0] + eps, worldPos[1], worldPos[2]], spec, timeSec, uvScale);
+  const hy = sampleProceduralScalar3D([worldPos[0], worldPos[1] + eps, worldPos[2]], spec, timeSec, uvScale);
+  const hz = sampleProceduralScalar3D([worldPos[0], worldPos[1], worldPos[2] + eps], spec, timeSec, uvScale);
   return vec3Normalize([
     normal[0] - ((hx - h0) / eps) * strength * 4.0,
     normal[1] - ((hy - h0) / eps) * strength * 4.0,

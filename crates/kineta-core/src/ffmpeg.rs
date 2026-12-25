@@ -1,7 +1,8 @@
 use anyhow::{bail, Context, Result};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
+use std::process::{Command as StdCommand, Stdio};
+use std::sync::OnceLock;
 use tokio::io::AsyncWriteExt;
 use tokio::process::{Child, ChildStdin, Command};
 
@@ -18,11 +19,62 @@ pub struct AudioMuxTrack {
     pub duck_under_track_id: Option<String>,
     pub duck_db: Option<f64>,
     pub reverb: Option<f64>,
+    pub master_preset: Option<String>,
 }
 
 pub struct FfmpegPipe {
     child: Child,
     stdin: ChildStdin,
+}
+
+static PROBED_HW_ENCODER: OnceLock<(&'static str, bool)> = OnceLock::new();
+
+pub fn probe_hardware_encoder() -> (&'static str, bool) {
+    *PROBED_HW_ENCODER.get_or_init(|| {
+        for encoder in ["h264_nvenc", "h264_videotoolbox", "h264_vaapi"] {
+            let status = StdCommand::new("ffmpeg")
+                .args([
+                    "-v",
+                    "error",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "color=c=black:s=64x64:d=0.04",
+                    "-frames:v",
+                    "1",
+                    "-c:v",
+                    encoder,
+                    "-f",
+                    "null",
+                    "-",
+                ])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+            if let Ok(st) = status {
+                if st.success() {
+                    return (encoder, true);
+                }
+            }
+        }
+        ("libx264", false)
+    })
+}
+
+fn master_chain_for_preset(preset: Option<&str>) -> &'static str {
+    match preset.unwrap_or("none") {
+        "shorts-punchy" => {
+            "highpass=f=80,acompressor=threshold=-16dB:ratio=3:attack=5:release=80,loudnorm=I=-14:TP=-1.0:LRA=8"
+        }
+        "podcast-clean" => {
+            "highpass=f=90,equalizer=f=3000:t=q:w=1.2:g=2,acompressor=threshold=-18dB:ratio=2.5:attack=8:release=120,loudnorm=I=-14:TP=-1.0:LRA=8"
+        }
+        "cinema-warm" => {
+            "equalizer=f=120:t=q:w=1:g=1.5,lowpass=f=16000,acompressor=threshold=-20dB:ratio=2:attack=15:release=180,loudnorm=I=-14:TP=-1.0:LRA=8"
+        }
+        _ => "loudnorm=I=-14:TP=-1.0:LRA=8",
+    }
 }
 
 fn build_track_filter_ops(track: &AudioMuxTrack, project_duration_sec: f64) -> String {
@@ -82,6 +134,7 @@ fn build_track_filter_ops(track: &AudioMuxTrack, project_duration_sec: f64) -> S
 }
 
 impl FfmpegPipe {
+    #[allow(clippy::too_many_arguments)]
     pub async fn spawn(
         width: u32,
         height: u32,
@@ -90,6 +143,7 @@ impl FfmpegPipe {
         output_path: &Path,
         preset: &str,
         audio_tracks: &[AudioMuxTrack],
+        project_master_preset: Option<&str>,
     ) -> Result<Self> {
         let size_arg = format!("{}x{}", width, height);
         let fps_arg = format!("{:.3}", fps);
@@ -113,16 +167,37 @@ impl FfmpegPipe {
             cmd.arg("-i").arg(&track.path);
         }
 
-        cmd.args([
-            "-c:v",
-            "libx264",
-            "-preset",
-            preset,
-            "-pix_fmt",
-            "yuv420p",
-            "-movflags",
-            "+faststart",
-        ]);
+        let (encoder, is_hw) = probe_hardware_encoder();
+        if is_hw {
+            cmd.args([
+                "-c:v",
+                encoder,
+                "-pix_fmt",
+                "yuv420p",
+                "-movflags",
+                "+faststart",
+            ]);
+        } else {
+            let x264_preset = if preset == "ultrafast" {
+                "ultrafast"
+            } else {
+                "veryfast"
+            };
+            cmd.args([
+                "-c:v",
+                "libx264",
+                "-preset",
+                x264_preset,
+                "-crf",
+                "18",
+                "-threads",
+                "0",
+                "-pix_fmt",
+                "yuv420p",
+                "-movflags",
+                "+faststart",
+            ]);
+        }
 
         if !audio_tracks.is_empty() {
             let mut id_to_idx: HashMap<&str, usize> = HashMap::new();
@@ -186,16 +261,24 @@ impl FfmpegPipe {
                 }
             }
 
+            let chosen_preset = project_master_preset.or_else(|| {
+                audio_tracks
+                    .iter()
+                    .find_map(|t| t.master_preset.as_deref())
+            });
+            let master_chain = master_chain_for_preset(chosen_preset);
+
             if final_labels.len() == 1 {
                 filter_parts.push(format!(
-                    "{}loudnorm=I=-15:TP=-1.5:LRA=9[aout]",
-                    final_labels[0]
+                    "{}{}[aout]",
+                    final_labels[0], master_chain
                 ));
             } else {
                 filter_parts.push(format!(
-                    "{}amix=inputs={}:duration=longest:dropout_transition=0,loudnorm=I=-15:TP=-1.5:LRA=9[aout]",
+                    "{}amix=inputs={}:duration=longest:dropout_transition=0,{}[aout]",
                     final_labels.join(""),
-                    final_labels.len()
+                    final_labels.len(),
+                    master_chain
                 ));
             }
 

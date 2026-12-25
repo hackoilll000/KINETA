@@ -661,7 +661,6 @@ export class WebGL2MeshPipeline {
 
     const layer = evLayer.layer;
     const mat = layer.material;
-    const proc = mat.proceduralTexture;
     gl.uniform3fv(u('uBaseColor'), parseHexColorRgb(evLayer.colorOverride ?? mat.color));
     gl.uniform1f(u('uMetalness'), mat.metalness);
     gl.uniform1f(u('uRoughness'), mat.roughness);
@@ -675,12 +674,14 @@ export class WebGL2MeshPipeline {
     gl.uniform1f(u('uSubsurfaceIntensity'), mat.subsurfaceIntensity ?? 0);
     gl.uniform3fv(u('uOutlineColor'), parseHexColorRgb(mat.outlineColor ?? '#0B0C10'));
 
+    const rawProc = mat.proceduralTexture;
+    const proc = typeof rawProc === 'string' ? { type: rawProc } : rawProc;
     gl.uniform1i(u('uProcType'), procTypeToInt(proc?.type));
     gl.uniform1f(u('uProcScale'), proc?.scale ?? 0.02);
     gl.uniform3fv(u('uProcColorA'), parseHexColorRgb(proc?.colorA ?? mat.color));
     gl.uniform3fv(u('uProcColorB'), parseHexColorRgb(proc?.colorB ?? '#FFFFFF'));
     gl.uniform1f(u('uProcSeed'), proc?.seed ?? 1);
-    gl.uniform1f(u('uProcBump'), proc?.bumpStrength ?? 0);
+    gl.uniform1f(u('uProcBump'), mat.bumpStrength ?? proc?.bumpStrength ?? 0);
     gl.uniform1f(u('uProcSpeed'), proc?.speed ?? 0);
 
     const drawGeometry = (

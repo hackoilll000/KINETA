@@ -1,10 +1,18 @@
 use ab_glyph::{Font, FontArc, PxScale, ScaleFont};
+use cosmic_text::{
+    Attrs, Buffer as CosmicBuffer, CacheKey, Color as CosmicColor, Family, FontSystem, Metrics,
+    Shaping, SwashCache,
+};
+use rayon::prelude::*;
 use std::collections::HashMap;
-use std::sync::OnceLock;
+use std::path::Path;
+use std::process::{Command as StdCommand, Stdio};
+use std::sync::{Mutex, OnceLock};
 
 use crate::schema::{
-    EvaluatedBoneState, EvaluatedFrameState, EvaluatedLayerState, FractureConfig,
-    HeightNoiseConfig, Layer, PostProcessConfig, ProceduralTextureConfig, Vec3,
+    evaluate_frame_with_options, CameraDof, EvaluatedBoneState, EvaluatedFrameState,
+    EvaluatedLayerState, FractureConfig, HeightNoiseConfig, KinetaProject, Layer,
+    PostProcessConfig, ProceduralTextureConfig, SsaoConfig, Vec3,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -14,6 +22,306 @@ pub enum RenderPass {
     Normal,
     Wireframe,
     Silhouette,
+}
+
+const LUT_SIZE: usize = 4096;
+const LUT_MAX_LINEAR: f64 = 16.0;
+
+#[derive(Clone)]
+pub struct ShadowMap {
+    size: usize,
+    depth: Vec<f64>,
+    light_pos: Vec3,
+    bias: f64,
+}
+
+pub struct RenderContext {
+    pub width: u32,
+    pub height: u32,
+    pub buf: Vec<u8>,
+    pub z_buf: Vec<f64>,
+    pub ssao_raw: Vec<f32>,
+    pub ssao_blur: Vec<f32>,
+    pub dof_tmp: Vec<f32>,
+    pub copy_buf: Vec<u8>,
+    pub aces_lut: Vec<u8>,
+    pub vignette_lut_key: String,
+    pub vignette_lut: Vec<f32>,
+    pub cached_shadow_key: String,
+    pub cached_shadow: Option<ShadowMap>,
+}
+
+fn build_aces_lut() -> Vec<u8> {
+    let mut lut = vec![0u8; LUT_SIZE];
+    for (i, slot) in lut.iter_mut().enumerate() {
+        let x = (i as f64 / (LUT_SIZE - 1) as f64) * LUT_MAX_LINEAR;
+        let mapped = ((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14)).clamp(0.0, 1.0);
+        *slot = (mapped * 255.0).round().clamp(0.0, 255.0) as u8;
+    }
+    lut
+}
+
+impl RenderContext {
+    pub fn new(width: u32, height: u32) -> Self {
+        let w = width.max(64);
+        let h = height.max(64);
+        let px = (w as usize) * (h as usize);
+        let hw = ((w / 2).max(16)) as usize;
+        let hh = ((h / 2).max(16)) as usize;
+        Self {
+            width: w,
+            height: h,
+            buf: vec![0u8; px * 4],
+            z_buf: vec![f64::INFINITY; px],
+            ssao_raw: vec![0.0_f32; hw * hh],
+            ssao_blur: vec![0.0_f32; hw * hh],
+            dof_tmp: vec![0.0_f32; px * 4],
+            copy_buf: vec![0u8; px * 4],
+            aces_lut: build_aces_lut(),
+            vignette_lut_key: String::new(),
+            vignette_lut: vec![1.0_f32; px],
+            cached_shadow_key: String::new(),
+            cached_shadow: None,
+        }
+    }
+
+    pub fn ensure_size(&mut self, width: u32, height: u32) {
+        let w = width.max(64);
+        let h = height.max(64);
+        if self.width == w && self.height == h {
+            return;
+        }
+        let px = (w as usize) * (h as usize);
+        let hw = ((w / 2).max(16)) as usize;
+        let hh = ((h / 2).max(16)) as usize;
+        self.width = w;
+        self.height = h;
+        self.buf.resize(px * 4, 0);
+        self.z_buf.resize(px, f64::INFINITY);
+        self.ssao_raw.resize(hw * hh, 0.0);
+        self.ssao_blur.resize(hw * hh, 0.0);
+        self.dof_tmp.resize(px * 4, 0.0);
+        self.copy_buf.resize(px * 4, 0);
+        self.vignette_lut_key.clear();
+        self.vignette_lut.resize(px, 1.0);
+        self.cached_shadow_key.clear();
+        self.cached_shadow = None;
+    }
+}
+
+#[derive(Clone)]
+struct DecodedRaster {
+    width: u32,
+    height: u32,
+    rgba: Vec<u8>,
+}
+
+static IMAGE_RASTER_CACHE: OnceLock<Mutex<HashMap<String, Option<DecodedRaster>>>> = OnceLock::new();
+static VIDEO_FRAME_CACHE: OnceLock<Mutex<HashMap<String, Option<DecodedRaster>>>> = OnceLock::new();
+static COSMIC_STATE: OnceLock<Option<Mutex<(FontSystem, SwashCache)>>> = OnceLock::new();
+
+fn resolve_media_path(src: &str, base_dir: Option<&Path>) -> std::path::PathBuf {
+    let p = Path::new(src);
+    if p.is_absolute() {
+        return p.to_path_buf();
+    }
+    if let Some(dir) = base_dir {
+        let rel = dir.join(p);
+        if rel.is_file() {
+            return rel;
+        }
+    }
+    p.to_path_buf()
+}
+
+fn probe_media_size(path: &Path) -> Option<(u32, u32)> {
+    let out = StdCommand::new("ffprobe")
+        .args([
+            "-v",
+            "error",
+            "-select_streams",
+            "v:0",
+            "-show_entries",
+            "stream=width,height",
+            "-of",
+            "csv=s=x:p=0",
+        ])
+        .arg(path)
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let mut parts = text.trim().split('x');
+    let w: u32 = parts.next()?.parse().ok()?;
+    let h: u32 = parts.next()?.parse().ok()?;
+    if w > 0 && h > 0 {
+        Some((w, h))
+    } else {
+        None
+    }
+}
+
+fn load_image_rgba(src: &str, base_dir: Option<&Path>) -> Option<DecodedRaster> {
+    if src.is_empty() || src.starts_with("data:") {
+        return None;
+    }
+    let resolved = resolve_media_path(src, base_dir);
+    let key = resolved.display().to_string();
+    let cache = IMAGE_RASTER_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(guard) = cache.lock() {
+        if let Some(entry) = guard.get(&key) {
+            return entry.clone();
+        }
+    }
+    let decoded = if resolved.is_file() {
+        probe_media_size(&resolved).and_then(|(w, h)| {
+            let max_dim = 1024.0_f64;
+            let s = if (w as f64) > max_dim || (h as f64) > max_dim {
+                (max_dim / w as f64).min(max_dim / h as f64)
+            } else {
+                1.0
+            };
+            let ow = ((w as f64 * s).round() as u32).max(2);
+            let oh = ((h as f64 * s).round() as u32).max(2);
+            let scale_arg = format!("scale={}:{}", ow, oh);
+            let out = StdCommand::new("ffmpeg")
+                .args(["-v", "error", "-i"])
+                .arg(&resolved)
+                .args([
+                    "-vf",
+                    &scale_arg,
+                    "-frames:v",
+                    "1",
+                    "-f",
+                    "rawvideo",
+                    "-pix_fmt",
+                    "rgba",
+                    "pipe:1",
+                ])
+                .stdin(Stdio::null())
+                .stderr(Stdio::null())
+                .output()
+                .ok()?;
+            let need = (ow as usize) * (oh as usize) * 4;
+            if out.status.success() && out.stdout.len() >= need {
+                Some(DecodedRaster {
+                    width: ow,
+                    height: oh,
+                    rgba: out.stdout[..need].to_vec(),
+                })
+            } else {
+                None
+            }
+        })
+    } else {
+        None
+    };
+
+    if let Ok(mut guard) = cache.lock() {
+        guard.insert(key, decoded.clone());
+    }
+    decoded
+}
+
+fn load_video_frame_rgba(src: &str, time_sec: f64, base_dir: Option<&Path>) -> Option<DecodedRaster> {
+    if src.is_empty() {
+        return None;
+    }
+    let resolved = resolve_media_path(src, base_dir);
+    if !resolved.is_file() {
+        return None;
+    }
+    let ms = (time_sec.max(0.0) * 1000.0).round() as u64;
+    let key = format!("{}@{}", resolved.display(), ms);
+    let cache = VIDEO_FRAME_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(guard) = cache.lock() {
+        if let Some(entry) = guard.get(&key) {
+            return entry.clone();
+        }
+    }
+    let decoded = probe_media_size(&resolved).and_then(|(w, h)| {
+        let max_w = 960.0_f64;
+        let (ow, oh) = if (w as f64) > max_w {
+            let s = max_w / (w as f64);
+            (
+                ((((w as f64) * s) / 2.0).round() as u32 * 2).max(2),
+                ((((h as f64) * s) / 2.0).round() as u32 * 2).max(2),
+            )
+        } else {
+            (w.max(2), h.max(2))
+        };
+        let ts_arg = format!("{:.4}", (ms as f64) / 1000.0);
+        let scale_arg = format!("scale={}:{}", ow, oh);
+        let out = StdCommand::new("ffmpeg")
+            .args(["-v", "error", "-ss", &ts_arg, "-i"])
+            .arg(&resolved)
+            .args([
+                "-vf",
+                &scale_arg,
+                "-frames:v",
+                "1",
+                "-f",
+                "rawvideo",
+                "-pix_fmt",
+                "rgba",
+                "pipe:1",
+            ])
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+            .ok()?;
+        let need = (ow as usize) * (oh as usize) * 4;
+        if out.status.success() && out.stdout.len() >= need {
+            Some(DecodedRaster {
+                width: ow,
+                height: oh,
+                rgba: out.stdout[..need].to_vec(),
+            })
+        } else {
+            None
+        }
+    });
+
+    if let Ok(mut guard) = cache.lock() {
+        if guard.len() > 240 {
+            guard.clear();
+        }
+        guard.insert(key, decoded.clone());
+    }
+    decoded
+}
+
+fn sample_bilinear_rgba(raster: &DecodedRaster, u: f64, v: f64) -> [f64; 4] {
+    let wu = u - u.floor();
+    let wv = v - v.floor();
+    let fx = wu * ((raster.width.saturating_sub(1)) as f64);
+    let fy = wv * ((raster.height.saturating_sub(1)) as f64);
+    let x0 = fx.floor() as usize;
+    let y0 = fy.floor() as usize;
+    let x1 = (x0 + 1).min((raster.width as usize).saturating_sub(1));
+    let y1 = (y0 + 1).min((raster.height as usize).saturating_sub(1));
+    let tx = fx - x0 as f64;
+    let ty = fy - y0 as f64;
+    let rw = raster.width as usize;
+    let d = &raster.rgba;
+    let i00 = (y0 * rw + x0) * 4;
+    let i10 = (y0 * rw + x1) * 4;
+    let i01 = (y1 * rw + x0) * 4;
+    let i11 = (y1 * rw + x1) * 4;
+    let w00 = (1.0 - tx) * (1.0 - ty);
+    let w10 = tx * (1.0 - ty);
+    let w01 = (1.0 - tx) * ty;
+    let w11 = tx * ty;
+    [
+        (d[i00] as f64 * w00 + d[i10] as f64 * w10 + d[i01] as f64 * w01 + d[i11] as f64 * w11) / 255.0,
+        (d[i00 + 1] as f64 * w00 + d[i10 + 1] as f64 * w10 + d[i01 + 1] as f64 * w01 + d[i11 + 1] as f64 * w11) / 255.0,
+        (d[i00 + 2] as f64 * w00 + d[i10 + 2] as f64 * w10 + d[i01 + 2] as f64 * w01 + d[i11 + 2] as f64 * w11) / 255.0,
+        (d[i00 + 3] as f64 * w00 + d[i10 + 3] as f64 * w10 + d[i01 + 3] as f64 * w01 + d[i11 + 3] as f64 * w11) / 255.0,
+    ]
 }
 
 static DEFAULT_FONT: OnceLock<Option<FontArc>> = OnceLock::new();
@@ -27,6 +335,8 @@ fn load_default_ttf() -> Option<&'static FontArc> {
                 "/usr/share/fonts/truetype/jetbrains-mono/JetBrainsMono-Bold.ttf",
                 "/usr/share/fonts/truetype/jetbrains-mono/JetBrainsMono-Regular.ttf",
                 "/usr/share/fonts/truetype/liberation/LiberationMono-Regular.ttf",
+                "/usr/share/fonts/truetype/noto/NotoSans-Bold.ttf",
+                "/usr/share/fonts/truetype/noto/NotoSansDevanagari-Bold.ttf",
             ];
             for path in candidates {
                 if let Ok(bytes) = std::fs::read(path) {
@@ -36,6 +346,16 @@ fn load_default_ttf() -> Option<&'static FontArc> {
                 }
             }
             None
+        })
+        .as_ref()
+}
+
+fn get_cosmic_state() -> Option<&'static Mutex<(FontSystem, SwashCache)>> {
+    COSMIC_STATE
+        .get_or_init(|| {
+            let font_system = FontSystem::new();
+            let swash_cache = SwashCache::new();
+            Some(Mutex::new((font_system, swash_cache)))
         })
         .as_ref()
 }
@@ -518,12 +838,12 @@ fn fbm_3d(x: f64, y: f64, z: f64, seed: i32, octaves: u32) -> f64 {
 }
 
 fn evaluate_procedural_value(pos: Vec3, cfg: &ProceduralTextureConfig, time_sec: f64) -> f64 {
-    let sc = cfg.scale.max(0.0005);
+    let sc = cfg.scale.unwrap_or(0.05).max(0.0005);
     let drift = time_sec * cfg.speed.unwrap_or(0.0);
     let sx = pos[0] * sc + drift;
     let sy = pos[1] * sc;
     let sz = pos[2] * sc + drift * 0.7;
-    let seed = cfg.seed as i32;
+    let seed = cfg.seed.unwrap_or(11) as i32;
     let oct = cfg.octaves.unwrap_or(4);
 
     match cfg.tex_type.as_str() {
@@ -575,6 +895,31 @@ fn evaluate_procedural_value(pos: Vec3, cfg: &ProceduralTextureConfig, time_sec:
             let fx = (sx - sx.floor()).abs();
             let fz = (sz - sz.floor()).abs();
             if fx < 0.08 || fz < 0.08 { 0.9 } else { 0.15 }
+        }
+        "parchment" => {
+            let base = fbm_3d(sx * 0.8, sy * 0.8, sz * 0.8, seed, 4);
+            let grain = fbm_3d(sx * 3.5, sy * 3.5, sz * 3.5, seed + 19, 2);
+            (0.75 * base + 0.25 * grain).clamp(0.0, 1.0)
+        }
+        "concrete" => {
+            let macro_n = fbm_3d(sx * 0.9, sy * 0.9, sz * 0.9, seed, 4);
+            let speckles = hash3i((sx * 6.0).floor() as i32, (sy * 6.0).floor() as i32, (sz * 6.0).floor() as i32, seed + 7);
+            (macro_n * 0.72 + speckles * 0.28).clamp(0.0, 1.0)
+        }
+        "fabric" => {
+            let u = 0.5 + 0.5 * (sx * 16.0).sin();
+            let v = 0.5 + 0.5 * (sz * 16.0).sin();
+            (0.35 + 0.35 * (u * 0.5 + v * 0.5) + 0.3 * fbm_3d(sx, sy, sz, seed, 2)).clamp(0.0, 1.0)
+        }
+        "brushedMetal" => {
+            let streak = fbm_3d(sx * 0.15, sy * 3.8, sz * 0.15, seed, 3);
+            let fine = 0.5 + 0.5 * (sy * 28.0 + streak * 4.0).sin();
+            (streak * 0.65 + fine * 0.35).clamp(0.0, 1.0)
+        }
+        "grass" => {
+            let clumps = fbm_3d(sx * 1.4, sy * 0.6, sz * 1.4, seed, 4);
+            let blades = hash3i((sx * 9.0).floor() as i32, 0, (sz * 9.0).floor() as i32, seed + 31);
+            (clumps * 0.62 + blades * 0.38).clamp(0.0, 1.0)
         }
         _ => fbm_3d(sx, sy, sz, seed, oct),
     }
@@ -1078,11 +1423,143 @@ fn draw_3d_ground_shadow(
     }
 }
 
-struct ShadowMap {
-    size: usize,
-    depth: Vec<f64>,
-    light_pos: Vec3,
-    bias: f64,
+struct ScreenTri {
+    x0: f32,
+    y0: f32,
+    z0: f32,
+    x1: f32,
+    y1: f32,
+    z1: f32,
+    x2: f32,
+    y2: f32,
+    z2: f32,
+    inv_area: f32,
+    rgba: [u8; 4],
+}
+
+fn rasterize_tiled_opaque_tris(
+    buf: &mut [u8],
+    z_buf: &mut [f64],
+    width: u32,
+    height: u32,
+    tris: &[ScreenTri],
+) {
+    if tris.is_empty() {
+        return;
+    }
+    const TILE_SZ: usize = 16;
+    let w = width as usize;
+    let h = height as usize;
+    let tiles_x = (w + TILE_SZ - 1) / TILE_SZ;
+    let tiles_y = (h + TILE_SZ - 1) / TILE_SZ;
+    let mut bins: Vec<Vec<usize>> = vec![Vec::new(); tiles_x * tiles_y];
+
+    for (ti, tri) in tris.iter().enumerate() {
+        let min_x = tri.x0.min(tri.x1).min(tri.x2).floor().max(0.0) as usize;
+        let max_x = (tri.x0.max(tri.x1).max(tri.x2).ceil() as isize).min(w as isize - 1);
+        let min_y = tri.y0.min(tri.y1).min(tri.y2).floor().max(0.0) as usize;
+        let max_y = (tri.y0.max(tri.y1).max(tri.y2).ceil() as isize).min(h as isize - 1);
+        if (min_x as isize) > max_x || (min_y as isize) > max_y {
+            continue;
+        }
+        let tx0 = min_x / TILE_SZ;
+        let tx1 = (max_x as usize) / TILE_SZ;
+        let ty0 = min_y / TILE_SZ;
+        let ty1 = (max_y as usize) / TILE_SZ;
+        for ty in ty0..=ty1 {
+            for tx in tx0..=tx1 {
+                bins[ty * tiles_x + tx].push(ti);
+            }
+        }
+    }
+
+    let strip_px = TILE_SZ * w;
+    buf.par_chunks_mut(strip_px * 4)
+        .zip(z_buf.par_chunks_mut(strip_px))
+        .enumerate()
+        .for_each(|(ty, (buf_strip, z_strip))| {
+            let y_start = ty * TILE_SZ;
+            let y_end = ((ty + 1) * TILE_SZ).min(h);
+            for tx in 0..tiles_x {
+                let bin = &bins[ty * tiles_x + tx];
+                if bin.is_empty() {
+                    continue;
+                }
+                let x_start = tx * TILE_SZ;
+                let x_end = ((tx + 1) * TILE_SZ).min(w);
+                for &ti in bin {
+                    let tri = &tris[ti];
+                    let t_min_x = (tri.x0.min(tri.x1).min(tri.x2).floor().max(x_start as f32)) as usize;
+                    let t_max_x = (tri.x0.max(tri.x1).max(tri.x2).ceil().min((x_end - 1) as f32)) as usize;
+                    let t_min_y = (tri.y0.min(tri.y1).min(tri.y2).floor().max(y_start as f32)) as usize;
+                    let t_max_y = (tri.y0.max(tri.y1).max(tri.y2).ceil().min((y_end - 1) as f32)) as usize;
+                    if t_min_x > t_max_x || t_min_y > t_max_y {
+                        continue;
+                    }
+                    let inv = tri.inv_area;
+                    for py_abs in t_min_y..=t_max_y {
+                        let local_y = py_abs - y_start;
+                        let py = py_abs as f32 + 0.5;
+                        let row_off = local_y * w;
+                        let mut x = t_min_x;
+                        // 4-wide SIMD-friendly pixel edge evaluation loop
+                        while x + 3 <= t_max_x {
+                            let px4 = [
+                                x as f32 + 0.5,
+                                (x + 1) as f32 + 0.5,
+                                (x + 2) as f32 + 0.5,
+                                (x + 3) as f32 + 0.5,
+                            ];
+                            let mut w0_4 = [0.0_f32; 4];
+                            let mut w1_4 = [0.0_f32; 4];
+                            let mut w2_4 = [0.0_f32; 4];
+                            let mut d_4 = [0.0_f32; 4];
+                            for lane in 0..4 {
+                                let px = px4[lane];
+                                w0_4[lane] = ((tri.x1 - px) * (tri.y2 - py) - (tri.y1 - py) * (tri.x2 - px)) * inv;
+                                w1_4[lane] = ((tri.x2 - px) * (tri.y0 - py) - (tri.y2 - py) * (tri.x0 - px)) * inv;
+                                w2_4[lane] = 1.0 - w0_4[lane] - w1_4[lane];
+                                d_4[lane] = w0_4[lane] * tri.z0 + w1_4[lane] * tri.z1 + w2_4[lane] * tri.z2;
+                            }
+                            for lane in 0..4 {
+                                if w0_4[lane] >= -0.001 && w1_4[lane] >= -0.001 && w2_4[lane] >= -0.001 {
+                                    let idx = row_off + x + lane;
+                                    let d = d_4[lane] as f64;
+                                    if d < z_strip[idx] {
+                                        z_strip[idx] = d;
+                                        let pi = idx * 4;
+                                        buf_strip[pi] = tri.rgba[0];
+                                        buf_strip[pi + 1] = tri.rgba[1];
+                                        buf_strip[pi + 2] = tri.rgba[2];
+                                        buf_strip[pi + 3] = 255;
+                                    }
+                                }
+                            }
+                            x += 4;
+                        }
+                        while x <= t_max_x {
+                            let px = x as f32 + 0.5;
+                            let w0 = ((tri.x1 - px) * (tri.y2 - py) - (tri.y1 - py) * (tri.x2 - px)) * inv;
+                            let w1 = ((tri.x2 - px) * (tri.y0 - py) - (tri.y2 - py) * (tri.x0 - px)) * inv;
+                            let w2 = 1.0 - w0 - w1;
+                            if w0 >= -0.001 && w1 >= -0.001 && w2 >= -0.001 {
+                                let idx = row_off + x;
+                                let d = (w0 * tri.z0 + w1 * tri.z1 + w2 * tri.z2) as f64;
+                                if d < z_strip[idx] {
+                                    z_strip[idx] = d;
+                                    let pi = idx * 4;
+                                    buf_strip[pi] = tri.rgba[0];
+                                    buf_strip[pi + 1] = tri.rgba[1];
+                                    buf_strip[pi + 2] = tri.rgba[2];
+                                    buf_strip[pi + 3] = 255;
+                                }
+                            }
+                            x += 1;
+                        }
+                    }
+                }
+            }
+        });
 }
 
 fn build_shadow_map(frame: &EvaluatedFrameState) -> Option<ShadowMap> {
@@ -1191,6 +1668,7 @@ fn build_voronoi_shards(
     out
 }
 
+#[allow(clippy::too_many_arguments)]
 fn rasterize_3d_layer(
     buf: &mut [u8],
     z_buf: &mut [f64],
@@ -1200,6 +1678,7 @@ fn rasterize_3d_layer(
     cam_pos: Vec3,
     cam_target: Vec3,
     pass: RenderPass,
+    base_dir: Option<&Path>,
 ) {
     let mat = ev.layer.material.as_ref();
     let base_rgba = parse_hex_rgba(mat.map(|m| m.color.as_str()).unwrap_or("#E2E4E9"), ev.opacity);
@@ -1232,7 +1711,15 @@ fn rasterize_3d_layer(
             .unwrap_or(mat.map(|m| m.color.as_str()).unwrap_or("#E2E4E9")),
     );
     let sss_int = mat.and_then(|m| m.subsurface_intensity).unwrap_or(0.0);
-    let proc_tex = mat.and_then(|m| m.procedural_texture.as_ref());
+    let proc_tex = mat.and_then(|m| m.procedural_texture.as_ref().map(|s| s.as_config()));
+    let albedo_raster = mat
+        .and_then(|m| m.albedo_map.as_deref())
+        .and_then(|src| load_image_rgba(src, base_dir));
+    let can_cull_backface = !is_wire
+        && matches!(
+            ev.layer.mesh_type.as_deref().unwrap_or("icosahedron"),
+            "sphere" | "cube" | "icosahedron" | "octahedron" | "torus" | "torusKnot" | "cylinder" | "cone" | "capsule"
+        );
 
     let fog = &frame.environment.fog;
     let fog_rgba = parse_hex_rgba(&fog.color, 1.0);
@@ -1290,6 +1777,46 @@ fn rasterize_3d_layer(
             })
             .collect();
 
+        // Frustum AABB culling across projected vertices
+        let mut min_sx = f64::INFINITY;
+        let mut max_sx = f64::NEG_INFINITY;
+        let mut min_sy = f64::INFINITY;
+        let mut max_sy = f64::NEG_INFINITY;
+        let mut any_vis = false;
+        for pv in proj_verts.iter().flatten() {
+            any_vis = true;
+            min_sx = min_sx.min(pv.0);
+            max_sx = max_sx.max(pv.0);
+            min_sy = min_sy.min(pv.1);
+            max_sy = max_sy.max(pv.1);
+        }
+        if !any_vis
+            || max_sx < -8.0
+            || min_sx > (frame.width as f64) + 8.0
+            || max_sy < -8.0
+            || min_sy > (frame.height as f64) + 8.0
+        {
+            continue;
+        }
+
+        // Smooth outward vertex normals for normal-safe backface culling
+        let mut vert_normals = vec![[0.0_f64; 3]; world_verts.len()];
+        if can_cull_backface {
+            let mut center = [0.0_f64; 3];
+            for wv in &world_verts {
+                center[0] += wv[0];
+                center[1] += wv[1];
+                center[2] += wv[2];
+            }
+            let inv_v = 1.0 / (world_verts.len().max(1) as f64);
+            center[0] *= inv_v;
+            center[1] *= inv_v;
+            center[2] *= inv_v;
+            for (i, wv) in world_verts.iter().enumerate() {
+                vert_normals[i] = normalize([wv[0] - center[0], wv[1] - center[1], wv[2] - center[2]]);
+            }
+        }
+
         if outline_w > 0.01 && !is_wire && pass == RenderPass::Beauty {
             let expand = outline_w * 1.4;
             for tri in &tris {
@@ -1318,6 +1845,13 @@ fn rasterize_3d_layer(
             }
         }
 
+        let use_tiled = !is_wire && base_rgba[3] == 255 && tris.len() >= 12;
+        let mut tiled_tris: Vec<ScreenTri> = if use_tiled {
+            Vec::with_capacity(tris.len())
+        } else {
+            Vec::new()
+        };
+
         for tri in tris {
             let (Some(p0), Some(p1), Some(p2)) =
                 (proj_verts[tri[0]], proj_verts[tri[1]], proj_verts[tri[2]])
@@ -1335,9 +1869,6 @@ fn rasterize_3d_layer(
             let w0 = world_verts[tri[0]];
             let w1 = world_verts[tri[1]];
             let w2 = world_verts[tri[2]];
-            let e1 = [w1[0] - w0[0], w1[1] - w0[1], w1[2] - w0[2]];
-            let e2 = [w2[0] - w0[0], w2[1] - w0[1], w2[2] - w0[2]];
-            let mut n = normalize(cross(e1, e2));
             let centroid = [
                 (w0[0] + w1[0] + w2[0]) / 3.0,
                 (w0[1] + w1[1] + w2[1]) / 3.0,
@@ -1348,129 +1879,189 @@ fn rasterize_3d_layer(
                 cam_pos[1] - centroid[1],
                 cam_pos[2] - centroid[2],
             ]);
+
+            if can_cull_backface
+                && dot(vert_normals[tri[0]], view_dir) < -0.18
+                && dot(vert_normals[tri[1]], view_dir) < -0.18
+                && dot(vert_normals[tri[2]], view_dir) < -0.18
+            {
+                continue;
+            }
+
+            let e1 = [w1[0] - w0[0], w1[1] - w0[1], w1[2] - w0[2]];
+            let e2 = [w2[0] - w0[0], w2[1] - w0[1], w2[2] - w0[2]];
+            let mut n = normalize(cross(e1, e2));
             if dot(n, view_dir) < 0.0 {
                 n = [-n[0], -n[1], -n[2]];
             }
 
-            match pass {
+            let col: [u8; 4] = match pass {
                 RenderPass::Depth => {
                     let view_z = (p0.2 + p1.2 + p2.2) / 3.0;
                     let d = (1.0 - (view_z - 120.0) / 1800.0).clamp(0.0, 1.0);
                     let g = (d * 255.0).round() as u8;
-                    rasterize_triangle_z(buf, z_buf, frame.width, frame.height, p0, p1, p2, [g, g, g, base_rgba[3]]);
-                    continue;
+                    [g, g, g, base_rgba[3]]
                 }
-                RenderPass::Normal => {
-                    let col = [
-                        ((n[0] * 0.5 + 0.5) * 255.0).round().clamp(0.0, 255.0) as u8,
-                        ((n[1] * 0.5 + 0.5) * 255.0).round().clamp(0.0, 255.0) as u8,
-                        ((n[2] * 0.5 + 0.5) * 255.0).round().clamp(0.0, 255.0) as u8,
-                        base_rgba[3],
-                    ];
-                    rasterize_triangle_z(buf, z_buf, frame.width, frame.height, p0, p1, p2, col);
-                    continue;
-                }
-                RenderPass::Silhouette => {
-                    rasterize_triangle_z(buf, z_buf, frame.width, frame.height, p0, p1, p2, [255, 255, 255, base_rgba[3]]);
-                    continue;
-                }
-                _ => {}
-            }
-
-            let (mut ar, mut ag, mut ab) = if let Some(cols) = vcols.as_ref() {
-                let c0 = cols.get(tri[0]).copied().unwrap_or(base_rgba);
-                let c1 = cols.get(tri[1]).copied().unwrap_or(base_rgba);
-                let c2 = cols.get(tri[2]).copied().unwrap_or(base_rgba);
-                (
-                    ((c0[0] as f64) + (c1[0] as f64) + (c2[0] as f64)) / 765.0,
-                    ((c0[1] as f64) + (c1[1] as f64) + (c2[1] as f64)) / 765.0,
-                    ((c0[2] as f64) + (c1[2] as f64) + (c2[2] as f64)) / 765.0,
-                )
-            } else {
-                (base_rgb01[0], base_rgb01[1], base_rgb01[2])
-            };
-
-            if let Some(pt) = proc_tex {
-                let tval = evaluate_procedural_value(centroid, pt, frame.time_sec);
-                let ca = parse_hex_rgb01(&pt.color_a);
-                let cb = parse_hex_rgb01(&pt.color_b);
-                ar = ca[0] + (cb[0] - ca[0]) * tval;
-                ag = ca[1] + (cb[1] - ca[1]) * tval;
-                ab = ca[2] + (cb[2] - ca[2]) * tval;
-                let bs = pt.bump_strength.unwrap_or(0.0);
-                if bs.abs() > 0.001 {
-                    let eps = 2.0;
-                    let gx = evaluate_procedural_value([centroid[0] + eps, centroid[1], centroid[2]], pt, frame.time_sec) - tval;
-                    let gz = evaluate_procedural_value([centroid[0], centroid[1], centroid[2] + eps], pt, frame.time_sec) - tval;
-                    n = normalize([n[0] - gx * bs * 3.0, n[1], n[2] - gz * bs * 3.0]);
-                }
-            }
-
-            let ndotl = dot(n, key_dir).max(0.0);
-            let ndotv = dot(n, view_dir).abs().max(0.001);
-            let half_v = normalize([
-                key_dir[0] + view_dir[0],
-                key_dir[1] + view_dir[1],
-                key_dir[2] + view_dir[2],
-            ]);
-            let ndoth = dot(n, half_v).max(0.0);
-            let shadow_vis = sample_shadow_pcf(shadow_map, centroid);
-            let fresnel = (1.0 - ndotv).powf(rim_pow);
-
-            let (mut r, mut g, mut b) = match shading_model {
-                "unlit" => (ar * (1.0 + emissive), ag * (1.0 + emissive), ab * (1.0 + emissive)),
-                "cel" => {
-                    let stepped = (ndotl * shadow_vis * cel_bands).floor() / (cel_bands - 1.0);
-                    let cel_spec = if ndoth > 0.92 { 0.32 * shadow_vis } else { 0.0 };
-                    let rim = fresnel * rim_int.max(0.32);
-                    let gain = amb_int * 0.85 + stepped * key_int * 0.82;
-                    (
-                        ar * key_rgb[0] * gain + key_rgb[0] * cel_spec + rim_rgb[0] * rim + ar * emissive,
-                        ag * key_rgb[1] * gain + key_rgb[1] * cel_spec + rim_rgb[1] * rim + ag * emissive,
-                        ab * key_rgb[2] * gain + key_rgb[2] * cel_spec + rim_rgb[2] * rim + ab * emissive,
-                    )
-                }
-                "glass" | "water" => {
-                    let f0 = if shading_model == "water" { 0.02 } else { 0.04 };
-                    let f = f0 + (1.0 - f0) * (1.0 - ndotv).powi(4);
-                    let spec = ndoth.powf(96.0) * 1.45 * shadow_vis;
-                    let sky_t = (n[1] * 0.5 + 0.5).clamp(0.0, 1.0);
-                    let w_diff = 0.32 + 0.68 * ndotl * shadow_vis;
-                    (
-                        ar * w_diff * (1.0 - f * 0.7) + (0.16 + 0.62 * sky_t) * f * 0.7 + spec + ar * emissive,
-                        ag * w_diff * (1.0 - f * 0.7) + (0.24 + 0.65 * sky_t) * f * 0.7 + spec + ag * emissive,
-                        ab * w_diff * (1.0 - f * 0.7) + (0.34 + 0.65 * sky_t) * f * 0.7 + spec + ab * emissive,
-                    )
-                }
+                RenderPass::Normal => [
+                    ((n[0] * 0.5 + 0.5) * 255.0).round().clamp(0.0, 255.0) as u8,
+                    ((n[1] * 0.5 + 0.5) * 255.0).round().clamp(0.0, 255.0) as u8,
+                    ((n[2] * 0.5 + 0.5) * 255.0).round().clamp(0.0, 255.0) as u8,
+                    base_rgba[3],
+                ],
+                RenderPass::Silhouette => [255, 255, 255, base_rgba[3]],
                 _ => {
-                    let shininess = 14.0 + (1.0 - roughness) * 68.0;
-                    let spec = ndoth.powf(shininess) * (0.18 + metalness * 0.85) * shadow_vis;
-                    let diff = amb_int + ndotl * key_int * (1.0 - metalness * 0.42) * shadow_vis;
-                    let sss = ((-dot(n, key_dir) + 0.5) / 1.5).max(0.0) * sss_int;
-                    let rim = fresnel * rim_int;
-                    (
-                        ar * diff * key_rgb[0] + key_rgb[0] * spec + sss_rgb[0] * sss + rim_rgb[0] * rim,
-                        ag * diff * key_rgb[1] + key_rgb[1] * spec + sss_rgb[1] * sss + rim_rgb[1] * rim,
-                        ab * diff * key_rgb[2] + key_rgb[2] * spec + sss_rgb[2] * sss + rim_rgb[2] * rim,
-                    )
+                    let (mut ar, mut ag, mut ab) = if let Some(cols) = vcols.as_ref() {
+                        let c0 = cols.get(tri[0]).copied().unwrap_or(base_rgba);
+                        let c1 = cols.get(tri[1]).copied().unwrap_or(base_rgba);
+                        let c2 = cols.get(tri[2]).copied().unwrap_or(base_rgba);
+                        (
+                            ((c0[0] as f64) + (c1[0] as f64) + (c2[0] as f64)) / 765.0,
+                            ((c0[1] as f64) + (c1[1] as f64) + (c2[1] as f64)) / 765.0,
+                            ((c0[2] as f64) + (c1[2] as f64) + (c2[2] as f64)) / 765.0,
+                        )
+                    } else {
+                        (base_rgb01[0], base_rgb01[1], base_rgb01[2])
+                    };
+
+                    if let Some(ref alb) = albedo_raster {
+                        let uv_tri = ev.layer.uvs.as_ref();
+                        let (u, v) = if let Some(uvs) = uv_tri {
+                            if tri[0] < uvs.len() && tri[1] < uvs.len() && tri[2] < uvs.len() {
+                                (
+                                    (uvs[tri[0]][0] + uvs[tri[1]][0] + uvs[tri[2]][0]) / 3.0,
+                                    (uvs[tri[0]][1] + uvs[tri[1]][1] + uvs[tri[2]][1]) / 3.0,
+                                )
+                            } else {
+                                (centroid[0] * 0.004 + 0.5, centroid[2] * 0.004 + 0.5)
+                            }
+                        } else {
+                            (centroid[0] * 0.004 + 0.5, centroid[2] * 0.004 + 0.5)
+                        };
+                        let sampled = sample_bilinear_rgba(alb, u, v);
+                        ar *= sampled[0];
+                        ag *= sampled[1];
+                        ab *= sampled[2];
+                    }
+
+                    if let Some(ref pt) = proc_tex {
+                        let tval = evaluate_procedural_value(centroid, pt, frame.time_sec);
+                        let ca = parse_hex_rgb01(pt.color_a.as_deref().unwrap_or("#262B36"));
+                        let cb = parse_hex_rgb01(pt.color_b.as_deref().unwrap_or("#B0B9C8"));
+                        let pr = ca[0] + (cb[0] - ca[0]) * tval;
+                        let pg = ca[1] + (cb[1] - ca[1]) * tval;
+                        let pb = ca[2] + (cb[2] - ca[2]) * tval;
+                        if albedo_raster.is_some() {
+                            ar = ar * 0.65 + pr * 0.35;
+                            ag = ag * 0.65 + pg * 0.35;
+                            ab = ab * 0.65 + pb * 0.35;
+                        } else {
+                            ar = pr;
+                            ag = pg;
+                            ab = pb;
+                        }
+                        let bs = pt
+                            .bump_strength
+                            .or_else(|| mat.and_then(|m| m.bump_strength))
+                            .unwrap_or(0.0);
+                        if bs.abs() > 0.001 {
+                            let eps = 2.0;
+                            let gx = evaluate_procedural_value([centroid[0] + eps, centroid[1], centroid[2]], pt, frame.time_sec) - tval;
+                            let gz = evaluate_procedural_value([centroid[0], centroid[1], centroid[2] + eps], pt, frame.time_sec) - tval;
+                            n = normalize([n[0] - gx * bs * 3.0, n[1], n[2] - gz * bs * 3.0]);
+                        }
+                    }
+
+                    let ndotl = dot(n, key_dir).max(0.0);
+                    let ndotv = dot(n, view_dir).abs().max(0.001);
+                    let half_v = normalize([
+                        key_dir[0] + view_dir[0],
+                        key_dir[1] + view_dir[1],
+                        key_dir[2] + view_dir[2],
+                    ]);
+                    let ndoth = dot(n, half_v).max(0.0);
+                    let shadow_vis = sample_shadow_pcf(shadow_map, centroid);
+                    let fresnel = (1.0 - ndotv).powf(rim_pow);
+
+                    let (mut r, mut g, mut b) = match shading_model {
+                        "unlit" => (ar * (1.0 + emissive), ag * (1.0 + emissive), ab * (1.0 + emissive)),
+                        "cel" => {
+                            let stepped = (ndotl * shadow_vis * cel_bands).floor() / (cel_bands - 1.0);
+                            let cel_spec = if ndoth > 0.92 { 0.32 * shadow_vis } else { 0.0 };
+                            let rim = fresnel * rim_int.max(0.32);
+                            let gain = amb_int * 0.85 + stepped * key_int * 0.82;
+                            (
+                                ar * key_rgb[0] * gain + key_rgb[0] * cel_spec + rim_rgb[0] * rim + ar * emissive,
+                                ag * key_rgb[1] * gain + key_rgb[1] * cel_spec + rim_rgb[1] * rim + ag * emissive,
+                                ab * key_rgb[2] * gain + key_rgb[2] * cel_spec + rim_rgb[2] * rim + ab * emissive,
+                            )
+                        }
+                        "glass" | "water" => {
+                            let f0 = if shading_model == "water" { 0.02 } else { 0.04 };
+                            let f = f0 + (1.0 - f0) * (1.0 - ndotv).powi(4);
+                            let spec = ndoth.powf(96.0) * 1.45 * shadow_vis;
+                            let sky_t = (n[1] * 0.5 + 0.5).clamp(0.0, 1.0);
+                            let w_diff = 0.32 + 0.68 * ndotl * shadow_vis;
+                            (
+                                ar * w_diff * (1.0 - f * 0.7) + (0.16 + 0.62 * sky_t) * f * 0.7 + spec + ar * emissive,
+                                ag * w_diff * (1.0 - f * 0.7) + (0.24 + 0.65 * sky_t) * f * 0.7 + spec + ag * emissive,
+                                ab * w_diff * (1.0 - f * 0.7) + (0.34 + 0.65 * sky_t) * f * 0.7 + spec + ab * emissive,
+                            )
+                        }
+                        _ => {
+                            let shininess = 14.0 + (1.0 - roughness) * 68.0;
+                            let spec = ndoth.powf(shininess) * (0.18 + metalness * 0.85) * shadow_vis;
+                            let diff = amb_int + ndotl * key_int * (1.0 - metalness * 0.42) * shadow_vis;
+                            let sss = ((-dot(n, key_dir) + 0.5) / 1.5).max(0.0) * sss_int;
+                            let rim = fresnel * rim_int;
+                            (
+                                ar * diff * key_rgb[0] + key_rgb[0] * spec + sss_rgb[0] * sss + rim_rgb[0] * rim,
+                                ag * diff * key_rgb[1] + key_rgb[1] * spec + sss_rgb[1] * sss + rim_rgb[1] * rim,
+                                ab * diff * key_rgb[2] + key_rgb[2] * spec + sss_rgb[2] * sss + rim_rgb[2] * rim,
+                            )
+                        }
+                    };
+
+                    if fog.enabled {
+                        let view_z = (p0.2 + p1.2 + p2.2) / 3.0;
+                        let fog_factor = ((view_z - fog.near) / fog_span).clamp(0.0, 1.0);
+                        r += ((fog_rgba[0] as f64 / 255.0) - r) * fog_factor;
+                        g += ((fog_rgba[1] as f64 / 255.0) - g) * fog_factor;
+                        b += ((fog_rgba[2] as f64 / 255.0) - b) * fog_factor;
+                    }
+
+                    [
+                        (r * 255.0).clamp(0.0, 255.0) as u8,
+                        (g * 255.0).clamp(0.0, 255.0) as u8,
+                        (b * 255.0).clamp(0.0, 255.0) as u8,
+                        base_rgba[3],
+                    ]
                 }
             };
 
-            if fog.enabled {
-                let view_z = (p0.2 + p1.2 + p2.2) / 3.0;
-                let fog_factor = ((view_z - fog.near) / fog_span).clamp(0.0, 1.0);
-                r += ((fog_rgba[0] as f64 / 255.0) - r) * fog_factor;
-                g += ((fog_rgba[1] as f64 / 255.0) - g) * fog_factor;
-                b += ((fog_rgba[2] as f64 / 255.0) - b) * fog_factor;
+            if use_tiled {
+                let area = (p1.0 - p0.0) * (p2.1 - p0.1) - (p1.1 - p0.1) * (p2.0 - p0.0);
+                if area.abs() >= 0.01 {
+                    tiled_tris.push(ScreenTri {
+                        x0: p0.0 as f32,
+                        y0: p0.1 as f32,
+                        z0: p0.2 as f32,
+                        x1: p1.0 as f32,
+                        y1: p1.1 as f32,
+                        z1: p1.2 as f32,
+                        x2: p2.0 as f32,
+                        y2: p2.1 as f32,
+                        z2: p2.2 as f32,
+                        inv_area: (1.0 / area) as f32,
+                        rgba: col,
+                    });
+                }
+            } else {
+                rasterize_triangle_z(buf, z_buf, frame.width, frame.height, p0, p1, p2, col);
             }
+        }
 
-            let col = [
-                (r * 255.0).clamp(0.0, 255.0) as u8,
-                (g * 255.0).clamp(0.0, 255.0) as u8,
-                (b * 255.0).clamp(0.0, 255.0) as u8,
-                base_rgba[3],
-            ];
-            rasterize_triangle_z(buf, z_buf, frame.width, frame.height, p0, p1, p2, col);
+        if use_tiled && !tiled_tris.is_empty() {
+            rasterize_tiled_opaque_tris(buf, z_buf, frame.width, frame.height, &tiled_tris);
         }
     }
 }
@@ -1587,6 +2178,90 @@ fn draw_bitmap_text(
     pass(color, 0, 0);
 }
 
+fn try_draw_cosmic_text(
+    buf: &mut [u8],
+    width: u32,
+    height: u32,
+    text: &str,
+    cx: f64,
+    cy: f64,
+    font_px: f64,
+    color: [u8; 4],
+    centered: bool,
+    outline: Option<[u8; 4]>,
+) -> bool {
+    let Some(state) = get_cosmic_state() else {
+        return false;
+    };
+    let Ok(mut guard) = state.lock() else {
+        return false;
+    };
+    let (ref mut font_system, ref mut swash_cache) = *guard;
+    if font_system.db().is_empty() {
+        return false;
+    }
+
+    let px = font_px.max(8.0) as f32;
+    let metrics = Metrics::new(px, px * 1.25);
+    let mut buffer = CosmicBuffer::new(font_system, metrics);
+    {
+        let mut borrowed = buffer.borrow_with(font_system);
+        borrowed.set_size(Some((width as f32) * 0.92), Some(height as f32));
+        let attrs = Attrs::new().family(Family::SansSerif);
+        borrowed.set_text(text, &attrs, Shaping::Advanced, None);
+        borrowed.shape_until_scroll(true);
+    }
+
+    let mut glyphs_to_draw: Vec<(CacheKey, i32, i32)> = Vec::new();
+    for run in buffer.layout_runs() {
+        let start_x = if centered {
+            cx as f32 - run.line_w * 0.5
+        } else {
+            cx as f32
+        };
+        let baseline_y = cy as f32 - px * 0.5 + run.line_y;
+        for glyph in run.glyphs.iter() {
+            let physical = glyph.physical((start_x, baseline_y), 1.0);
+            glyphs_to_draw.push((physical.cache_key, physical.x, physical.y));
+        }
+    }
+    if glyphs_to_draw.is_empty() {
+        return false;
+    }
+
+    let mut draw_pass = |rgba: [u8; 4], ox: i32, oy: i32| {
+        let base_col = CosmicColor::rgba(rgba[0], rgba[1], rgba[2], rgba[3]);
+        for &(cache_key, gx0, gy0) in &glyphs_to_draw {
+            swash_cache.with_pixels(font_system, cache_key, base_col, |px_x, px_y, col| {
+                let c = col.as_rgba();
+                if c[3] > 1 {
+                    blend_pixel(
+                        buf,
+                        width,
+                        height,
+                        gx0 + px_x + ox,
+                        gy0 + px_y + oy,
+                        c,
+                    );
+                }
+            });
+        }
+    };
+
+    if let Some(out_col) = outline {
+        for oy in -1..=1 {
+            for ox in -1..=1 {
+                if ox != 0 || oy != 0 {
+                    draw_pass(out_col, ox, oy);
+                }
+            }
+        }
+    }
+    draw_pass(color, 0, 0);
+    true
+}
+
+#[allow(clippy::too_many_arguments)]
 fn draw_ttf_or_bitmap_text(
     buf: &mut [u8],
     width: u32,
@@ -1601,6 +2276,11 @@ fn draw_ttf_or_bitmap_text(
     custom_font_path: Option<&str>,
 ) {
     if text.is_empty() {
+        return;
+    }
+    if (!text.is_ascii() || custom_font_path.is_none())
+        && try_draw_cosmic_text(buf, width, height, text, cx, cy, font_px, color, centered, outline)
+    {
         return;
     }
     let custom_font = custom_font_path
@@ -2055,6 +2735,480 @@ fn rasterize_27d_stickman(
     }
 }
 
+fn rasterize_character_rig(
+    buf: &mut [u8],
+    z_buf: &mut [f64],
+    frame: &EvaluatedFrameState,
+    ev: &EvaluatedLayerState,
+    cam_pos: Vec3,
+    cam_target: Vec3,
+) {
+    let Some(ch) = ev.character_state.as_ref() else {
+        return;
+    };
+    let Some((sx, sy, z)) = project_point(
+        ev.position,
+        cam_pos,
+        cam_target,
+        frame.camera_fov,
+        frame.width,
+        frame.height,
+    ) else {
+        return;
+    };
+    let persp = (frame.height as f64 * 1.15) / z.max(120.0);
+    let sc_x = ev.scale[0] * ch.squash_scale[0] * persp;
+    let sc_y = ev.scale[1] * ch.squash_scale[1] * persp;
+    let pal = ev.layer.palette.as_ref();
+    let skin_col = parse_hex_rgba(pal.and_then(|p| p.skin.as_deref()).unwrap_or("#F5C6A5"), ev.opacity);
+    let hair_col = parse_hex_rgba(pal.and_then(|p| p.hair.as_deref()).unwrap_or("#1E293B"), ev.opacity);
+    let outfit_col = parse_hex_rgba(pal.and_then(|p| p.outfit.as_deref()).unwrap_or("#3B82F6"), ev.opacity);
+    let accent_col = parse_hex_rgba(pal.and_then(|p| p.accent.as_deref()).unwrap_or("#F59E0B"), ev.opacity);
+    let ink_col = parse_hex_rgba(pal.and_then(|p| p.ink.as_deref()).unwrap_or("#0F172A"), ev.opacity);
+    let line_w = if ch.style == "2.7d-toon" {
+        (2.8 * persp).max(2.0)
+    } else {
+        (2.0 * persp).max(1.5)
+    };
+
+    let ground_y = ev.layer.ground_y.unwrap_or(-160.0);
+    if let Some((gx, gy_s, _)) = project_point(
+        [ev.position[0], ground_y, ev.position[2]],
+        cam_pos,
+        cam_target,
+        frame.camera_fov,
+        frame.width,
+        frame.height,
+    ) {
+        let rx = (48.0 * ev.scale[0] * persp).max(14.0);
+        let ry = (rx * 0.28).max(4.0);
+        for dy in -(ry.ceil() as i32)..=(ry.ceil() as i32) {
+            for dx in -(rx.ceil() as i32)..=(rx.ceil() as i32) {
+                let d2 = (dx as f64 * dx as f64) / (rx * rx) + (dy as f64 * dy as f64) / (ry * ry);
+                if d2 <= 1.0 {
+                    blend_pixel(
+                        buf,
+                        frame.width,
+                        frame.height,
+                        gx.round() as i32 + dx,
+                        gy_s.round() as i32 + dy,
+                        [0, 0, 0, (255.0 * (1.0 - d2) * 0.55 * ev.opacity) as u8],
+                    );
+                }
+            }
+        }
+    }
+
+    let pt = |lx: f64, ly: f64| -> (f64, f64) { (sx + lx * sc_x, sy - ly * sc_y) };
+    let t = ev.local_time_sec;
+    let (bob_y, left_arm, right_arm) = match ch.pose.as_str() {
+        "celebrate" => (
+            (t * 7.5).sin().abs() * 10.0,
+            (-46.0, 68.0 + (t * 7.5).cos() * 6.0),
+            (46.0, 68.0 + (t * 7.5).sin() * 6.0),
+        ),
+        "shock" => (6.0, (-44.0, 52.0), (44.0, 52.0)),
+        "shrug" => ((t * 2.4).sin() * 2.5, (-38.0, 42.0), (38.0, 42.0)),
+        "typing" => {
+            let tap = (t * 14.0).sin() * 5.0;
+            ((t * 2.4).sin() * 2.5, (-22.0, 16.0 + tap), (22.0, 16.0 - tap))
+        }
+        "drill" => {
+            let vib = (t * 28.0).sin() * 3.0;
+            ((t * 2.4).sin() * 2.5, (-30.0 + vib, 22.0), (44.0 + vib, 28.0))
+        }
+        _ => ((t * 2.4).sin() * 2.5, (-38.0, 12.0), (38.0, 12.0)),
+    };
+
+    let hip_l = pt(-12.0, -16.0 + bob_y);
+    let hip_r = pt(12.0, -16.0 + bob_y);
+    let foot_l = pt(-16.0, -68.0);
+    let foot_r = pt(16.0, -68.0);
+    let pant_col = if ch.style == "stickman-3d" {
+        ink_col
+    } else {
+        [30, 41, 59, (255.0 * ev.opacity) as u8]
+    };
+    draw_line_thick(buf, frame.width, frame.height, hip_l.0, hip_l.1, foot_l.0, foot_l.1, line_w * 2.2, pant_col);
+    draw_line_thick(buf, frame.width, frame.height, hip_r.0, hip_r.1, foot_r.0, foot_r.1, line_w * 2.2, pant_col);
+
+    let sh_l = pt(-20.0, 32.0 + bob_y);
+    let sh_r = pt(20.0, 32.0 + bob_y);
+    if ch.style != "stickman-3d" {
+        let b_l = pt(-17.0, -18.0 + bob_y);
+        let b_r = pt(17.0, -18.0 + bob_y);
+        rasterize_triangle_z(buf, z_buf, frame.width, frame.height, (sh_l.0, sh_l.1, z), (sh_r.0, sh_r.1, z), (b_r.0, b_r.1, z), outfit_col);
+        rasterize_triangle_z(buf, z_buf, frame.width, frame.height, (sh_l.0, sh_l.1, z), (b_r.0, b_r.1, z), (b_l.0, b_l.1, z), outfit_col);
+        draw_line_thick(buf, frame.width, frame.height, sh_l.0, sh_l.1, sh_r.0, sh_r.1, line_w, ink_col);
+        draw_line_thick(buf, frame.width, frame.height, sh_r.0, sh_r.1, b_r.0, b_r.1, line_w, ink_col);
+        draw_line_thick(buf, frame.width, frame.height, b_r.0, b_r.1, b_l.0, b_l.1, line_w, ink_col);
+        draw_line_thick(buf, frame.width, frame.height, b_l.0, b_l.1, sh_l.0, sh_l.1, line_w, ink_col);
+    } else {
+        let bot = pt(0.0, -16.0 + bob_y);
+        let top = pt(0.0, 34.0 + bob_y);
+        draw_line_thick(buf, frame.width, frame.height, bot.0, bot.1, top.0, top.1, line_w * 2.4, outfit_col);
+    }
+
+    if ch.accessories.iter().any(|a| a == "badge") {
+        let bp = pt(6.0, 20.0 + bob_y);
+        draw_filled_circle(buf, frame.width, frame.height, bp.0, bp.1, (7.0 * persp).max(4.0), accent_col);
+    }
+
+    let l_hand = pt(left_arm.0, left_arm.1 + bob_y);
+    let r_hand = pt(right_arm.0, right_arm.1 + bob_y);
+    draw_line_thick(buf, frame.width, frame.height, sh_l.0, sh_l.1, l_hand.0, l_hand.1, line_w * 1.9, outfit_col);
+    draw_line_thick(buf, frame.width, frame.height, sh_r.0, sh_r.1, r_hand.0, r_hand.1, line_w * 1.9, outfit_col);
+    draw_filled_circle(buf, frame.width, frame.height, l_hand.0, l_hand.1, (6.0 * persp).max(3.0), skin_col);
+    draw_filled_circle(buf, frame.width, frame.height, r_hand.0, r_hand.1, (6.0 * persp).max(3.0), skin_col);
+
+    let head_pt = pt(0.0, 62.0 + bob_y);
+    let hr = (26.0 * sc_x.max(sc_y)).max(10.0);
+    draw_filled_circle(buf, frame.width, frame.height, head_pt.0, head_pt.1, hr + line_w * 0.5, ink_col);
+    draw_filled_circle(buf, frame.width, frame.height, head_pt.0, head_pt.1, hr, skin_col);
+    draw_filled_circle(buf, frame.width, frame.height, head_pt.0, head_pt.1 - hr * 0.24, hr * 1.02, hair_col);
+    draw_filled_circle(buf, frame.width, frame.height, head_pt.0, head_pt.1 + hr * 0.08, hr * 0.86, skin_col);
+
+    if ch.accessories.iter().any(|a| a == "hat") {
+        draw_filled_rect(buf, frame.width, frame.height, head_pt.0 - hr * 1.25, head_pt.1 - hr * 0.92, hr * 2.5, hr * 0.28, accent_col, Some(ink_col));
+        draw_filled_rect(buf, frame.width, frame.height, head_pt.0 - hr * 0.8, head_pt.1 - hr * 1.48, hr * 1.6, hr * 0.58, accent_col, Some(ink_col));
+    }
+    if ch.accessories.iter().any(|a| a == "headphones") {
+        draw_filled_circle(buf, frame.width, frame.height, head_pt.0 - hr * 1.04, head_pt.1, (hr * 0.28).max(3.0), accent_col);
+        draw_filled_circle(buf, frame.width, frame.height, head_pt.0 + hr * 1.04, head_pt.1, (hr * 0.28).max(3.0), accent_col);
+    }
+
+    let eye_y = head_pt.1 - hr * 0.04;
+    let eye_sep = hr * 0.36;
+    let eye_r = (hr * 0.16).max(2.0);
+    let lid_open = (1.0 - ch.blink_amount).max(0.08);
+    if lid_open < 0.28 {
+        draw_line_thick(buf, frame.width, frame.height, head_pt.0 - eye_sep - eye_r, eye_y, head_pt.0 - eye_sep + eye_r, eye_y, (eye_r * 0.45).max(1.5), ink_col);
+        draw_line_thick(buf, frame.width, frame.height, head_pt.0 + eye_sep - eye_r, eye_y, head_pt.0 + eye_sep + eye_r, eye_y, (eye_r * 0.45).max(1.5), ink_col);
+    } else {
+        draw_filled_circle(buf, frame.width, frame.height, head_pt.0 - eye_sep, eye_y, eye_r, [255, 255, 255, 255]);
+        draw_filled_circle(buf, frame.width, frame.height, head_pt.0 + eye_sep, eye_y, eye_r, [255, 255, 255, 255]);
+        draw_filled_circle(buf, frame.width, frame.height, head_pt.0 - eye_sep, eye_y, (eye_r * 0.55).max(1.0), ink_col);
+        draw_filled_circle(buf, frame.width, frame.height, head_pt.0 + eye_sep, eye_y, (eye_r * 0.55).max(1.0), ink_col);
+    }
+
+    let mouth_y = head_pt.1 + hr * 0.42;
+    let mouth_w = hr * if ch.mouth_viseme == "ee" { 0.55 } else if ch.mouth_viseme == "oh" { 0.28 } else { 0.42 };
+    let mouth_h = (hr * 0.34 * ch.mouth_open).max(2.0);
+    if ch.mouth_viseme == "closed" || ch.mouth_open < 0.12 {
+        let smile = if ch.expression == "happy" { hr * 0.08 } else { 0.0 };
+        draw_line_thick(buf, frame.width, frame.height, head_pt.0 - mouth_w * 0.8, mouth_y - smile, head_pt.0, mouth_y + smile, (hr * 0.08).max(1.5), ink_col);
+        draw_line_thick(buf, frame.width, frame.height, head_pt.0, mouth_y + smile, head_pt.0 + mouth_w * 0.8, mouth_y - smile, (hr * 0.08).max(1.5), ink_col);
+    } else if ch.mouth_viseme == "oh" {
+        draw_filled_circle(buf, frame.width, frame.height, head_pt.0, mouth_y, (mouth_h * 0.9).max(2.5), [120, 24, 38, (255.0 * ev.opacity) as u8]);
+    } else {
+        draw_filled_rect(buf, frame.width, frame.height, head_pt.0 - mouth_w * 0.5, mouth_y - mouth_h * 0.5, mouth_w, mouth_h, [120, 24, 38, (255.0 * ev.opacity) as u8], Some(ink_col));
+        if ch.mouth_viseme == "ee" {
+            draw_filled_rect(buf, frame.width, frame.height, head_pt.0 - mouth_w * 0.4, mouth_y - mouth_h * 0.45, mouth_w * 0.8, (mouth_h * 0.35).max(1.0), [250, 250, 252, (255.0 * ev.opacity) as u8], None);
+        }
+    }
+}
+
+fn rasterize_video_layer(
+    buf: &mut [u8],
+    frame: &EvaluatedFrameState,
+    ev: &EvaluatedLayerState,
+    cam_pos: Vec3,
+    cam_target: Vec3,
+    base_dir: Option<&Path>,
+) {
+    let Some(src) = ev.layer.src.as_deref() else {
+        return;
+    };
+    let src_time = ev.video_source_time_sec.unwrap_or(0.0);
+    let raster = load_video_frame_rgba(src, src_time, base_dir)
+        .or_else(|| load_image_rgba(src, base_dir));
+    let Some(raster) = raster else {
+        return;
+    };
+    let Some((sx, sy, z)) = project_point(
+        ev.position,
+        cam_pos,
+        cam_target,
+        frame.camera_fov,
+        frame.width,
+        frame.height,
+    ) else {
+        return;
+    };
+    let scale = if ev.layer.render_as_3d_quad == Some(true) {
+        (frame.height as f64 * 1.12) / z.max(120.0)
+    } else {
+        1.0
+    };
+    let target_w = ((ev.layer.width.unwrap_or(raster.width as f64) * ev.scale[0] * scale).round() as i32).max(8);
+    let target_h = ((ev.layer.height.unwrap_or(raster.height as f64) * ev.scale[1] * scale).round() as i32).max(8);
+    let x0 = (sx - target_w as f64 * 0.5).round() as i32;
+    let y0 = (sy - target_h as f64 * 0.5).round() as i32;
+    let x_start = x0.max(0);
+    let y_start = y0.max(0);
+    let x_end = (x0 + target_w - 1).min(frame.width as i32 - 1);
+    let y_end = (y0 + target_h - 1).min(frame.height as i32 - 1);
+
+    let key_enabled = ev.layer.chroma_key.as_ref().and_then(|c| c.enabled) == Some(true);
+    let key_rgb = if key_enabled {
+        parse_hex_rgb01(ev.layer.chroma_key.as_ref().and_then(|c| c.color.as_deref()).unwrap_or("#00FF00"))
+    } else {
+        [0.0, 1.0, 0.0]
+    };
+    let sim = ev.layer.chroma_key.as_ref().and_then(|c| c.similarity).unwrap_or(0.25);
+    let smooth = ev.layer.chroma_key.as_ref().and_then(|c| c.smoothness).unwrap_or(0.12).max(0.02);
+
+    for py in y_start..=y_end {
+        let v = (py - y0) as f64 / ((target_h - 1).max(1) as f64);
+        for px in x_start..=x_end {
+            let u = (px - x0) as f64 / ((target_w - 1).max(1) as f64);
+            let [r01, g01, b01, a01] = sample_bilinear_rgba(&raster, u, v);
+            let mut alpha = a01 * ev.opacity;
+            if key_enabled {
+                let dist = ((r01 - key_rgb[0]).powi(2) + (g01 - key_rgb[1]).powi(2) + (b01 - key_rgb[2]).powi(2)).sqrt();
+                if dist <= sim {
+                    alpha = 0.0;
+                } else if dist < sim + smooth {
+                    alpha *= (dist - sim) / smooth;
+                }
+            }
+            if alpha > 0.01 {
+                blend_pixel(
+                    buf,
+                    frame.width,
+                    frame.height,
+                    px,
+                    py,
+                    [
+                        (r01 * 255.0).round().clamp(0.0, 255.0) as u8,
+                        (g01 * 255.0).round().clamp(0.0, 255.0) as u8,
+                        (b01 * 255.0).round().clamp(0.0, 255.0) as u8,
+                        (alpha * 255.0).round().clamp(0.0, 255.0) as u8,
+                    ],
+                );
+            }
+        }
+    }
+}
+
+fn apply_ssao_software(
+    buf: &mut [u8],
+    z_buf: &[f64],
+    w: u32,
+    h: u32,
+    cfg: &SsaoConfig,
+    ctx: Option<&mut RenderContext>,
+) {
+    if !cfg.enabled {
+        return;
+    }
+    const POISSON_8: [(f64, f64); 8] = [
+        (-0.613, -0.491),
+        (0.471, -0.684),
+        (-0.289, 0.722),
+        (0.759, 0.214),
+        (-0.842, 0.095),
+        (0.118, -0.921),
+        (0.556, 0.678),
+        (-0.145, -0.244),
+    ];
+    let hw = ((w / 2).max(16)) as usize;
+    let hh = ((h / 2).max(16)) as usize;
+    let wu = w as usize;
+    let hu = h as usize;
+    let radius = cfg.radius.unwrap_or(18.0).clamp(4.0, 64.0);
+    let intensity = cfg.intensity.unwrap_or(0.62).clamp(0.0, 1.5);
+    let bias = cfg.bias.unwrap_or(4.0).clamp(0.5, 40.0);
+    let taps = cfg.samples.unwrap_or(8).clamp(4, 8) as usize;
+    let seed = cfg.seed.unwrap_or(1337);
+
+    let mut local_raw;
+    let mut local_blur;
+    let (occ_raw, occ_blur) = if let Some(c) = ctx {
+        if c.ssao_raw.len() < hw * hh {
+            c.ssao_raw.resize(hw * hh, 0.0);
+        }
+        if c.ssao_blur.len() < hw * hh {
+            c.ssao_blur.resize(hw * hh, 0.0);
+        }
+        (&mut c.ssao_raw[..hw * hh], &mut c.ssao_blur[..hw * hh])
+    } else {
+        local_raw = vec![0.0_f32; hw * hh];
+        local_blur = vec![0.0_f32; hw * hh];
+        (local_raw.as_mut_slice(), local_blur.as_mut_slice())
+    };
+
+    occ_raw.par_chunks_mut(hw).enumerate().for_each(|(y, row_out)| {
+        let fy = (y * 2).min(hu - 1);
+        for (x, slot) in row_out.iter_mut().enumerate() {
+            let fx = (x * 2).min(wu - 1);
+            let d = z_buf[fy * wu + fx];
+            if !d.is_finite() || d > 50000.0 {
+                *slot = 0.0;
+                continue;
+            }
+            let h_val = ((x as u32 + 17).wrapping_mul(73_856_093)
+                ^ (y as u32 + 31).wrapping_mul(19_349_663)
+                ^ seed)
+                % 628;
+            let ang = (h_val as f64) * 0.01;
+            let (sa, ca) = ang.sin_cos();
+            let mut occ = 0.0_f64;
+            for &(ox, oy) in POISSON_8.iter().take(taps) {
+                let rx = (ox * ca - oy * sa) * radius;
+                let ry = (ox * sa + oy * ca) * radius;
+                let sx = (fx as f64 + rx).round().clamp(0.0, (wu - 1) as f64) as usize;
+                let sy = (fy as f64 + ry).round().clamp(0.0, (hu - 1) as f64) as usize;
+                let sd = z_buf[sy * wu + sx];
+                if sd.is_finite() && sd < d - bias && (d - sd) < radius * 16.0 {
+                    occ += 1.0;
+                }
+            }
+            *slot = (occ / taps as f64) as f32;
+        }
+    });
+
+    occ_blur.par_chunks_mut(hw).enumerate().for_each(|(y, row_out)| {
+        let cy = (y * 2).min(hu - 1);
+        for (x, slot) in row_out.iter_mut().enumerate() {
+            let cx = (x * 2).min(wu - 1);
+            let c_depth = z_buf[cy * wu + cx];
+            let mut sum = 0.0_f64;
+            let mut wt_sum = 0.0_f64;
+            for dy in -1..=1 {
+                let ny = (y as i32 + dy).clamp(0, hh as i32 - 1) as usize;
+                for dx in -1..=1 {
+                    let nx = (x as i32 + dx).clamp(0, hw as i32 - 1) as usize;
+                    let n_depth = z_buf[(ny * 2).min(hu - 1) * wu + (nx * 2).min(wu - 1)];
+                    let diff = if c_depth.is_finite() && n_depth.is_finite() {
+                        (c_depth - n_depth).abs()
+                    } else {
+                        0.0
+                    };
+                    let wt = if diff > 65.0 { 0.1 } else { 1.0 };
+                    sum += (occ_raw[ny * hw + nx] as f64) * wt;
+                    wt_sum += wt;
+                }
+            }
+            *slot = if wt_sum > 0.0 {
+                (sum / wt_sum) as f32
+            } else {
+                occ_raw[y * hw + x]
+            };
+        }
+    });
+
+    buf.par_chunks_mut(wu * 4).enumerate().for_each(|(y, row_buf)| {
+        let hy = (y >> 1).min(hh - 1);
+        for x in 0..wu {
+            let hx = (x >> 1).min(hw - 1);
+            let darken = (1.0 - (occ_blur[hy * hw + hx] as f64) * intensity).max(0.25);
+            let oi = x * 4;
+            row_buf[oi] = ((row_buf[oi] as f64) * darken).round() as u8;
+            row_buf[oi + 1] = ((row_buf[oi + 1] as f64) * darken).round() as u8;
+            row_buf[oi + 2] = ((row_buf[oi + 2] as f64) * darken).round() as u8;
+        }
+    });
+}
+
+fn apply_dof_software(
+    buf: &mut [u8],
+    z_buf: &[f64],
+    w: u32,
+    h: u32,
+    dof: &CameraDof,
+    ctx: Option<&mut RenderContext>,
+) {
+    if !dof.enabled || dof.aperture <= 0.01 {
+        return;
+    }
+    let wu = w as usize;
+    let hu = h as usize;
+    let aperture = dof.aperture.clamp(0.0, 1.0);
+    let max_blur = dof.max_blur.round().clamp(1.0, 16.0) as i32;
+    let focal = dof.focal_distance.max(50.0);
+
+    let mut local_tmp;
+    let tmp = if let Some(c) = ctx {
+        if c.dof_tmp.len() < wu * hu * 4 {
+            c.dof_tmp.resize(wu * hu * 4, 0.0);
+        }
+        &mut c.dof_tmp[..wu * hu * 4]
+    } else {
+        local_tmp = vec![0.0_f32; wu * hu * 4];
+        local_tmp.as_mut_slice()
+    };
+
+    let compute_coc = |d: f64| -> i32 {
+        if !d.is_finite() || d > 50000.0 {
+            return ((max_blur as f64) * aperture).round() as i32;
+        }
+        (((d - focal).abs() / focal) * aperture * (max_blur as f64) * 2.2)
+            .round()
+            .clamp(0.0, max_blur as f64) as i32
+    };
+
+    let buf_ref: &[u8] = buf;
+    tmp.par_chunks_mut(wu * 4).enumerate().for_each(|(y, tmp_row)| {
+        let row = y * wu;
+        for x in 0..wu {
+            let rad = compute_coc(z_buf[row + x]);
+            let ti = x * 4;
+            if rad <= 0 {
+                let si = (row + x) * 4;
+                tmp_row[ti] = buf_ref[si] as f32;
+                tmp_row[ti + 1] = buf_ref[si + 1] as f32;
+                tmp_row[ti + 2] = buf_ref[si + 2] as f32;
+                tmp_row[ti + 3] = buf_ref[si + 3] as f32;
+                continue;
+            }
+            let (mut r, mut g, mut b, mut wt) = (0.0_f32, 0.0_f32, 0.0_f32, 0.0_f32);
+            let step = if rad > 6 { 2 } else { 1 };
+            let mut k = -rad;
+            while k <= rad {
+                let sx = (x as i32 + k).clamp(0, wu as i32 - 1) as usize;
+                let si = (row + sx) * 4;
+                r += buf_ref[si] as f32;
+                g += buf_ref[si + 1] as f32;
+                b += buf_ref[si + 2] as f32;
+                wt += 1.0;
+                k += step;
+            }
+            tmp_row[ti] = r / wt;
+            tmp_row[ti + 1] = g / wt;
+            tmp_row[ti + 2] = b / wt;
+            tmp_row[ti + 3] = 255.0;
+        }
+    });
+
+    let tmp_ref: &[f32] = tmp;
+    buf.par_chunks_mut(wu * 4).enumerate().for_each(|(y, row_buf)| {
+        let row = y * wu;
+        for x in 0..wu {
+            let rad = compute_coc(z_buf[row + x]);
+            if rad <= 0 {
+                continue;
+            }
+            let (mut r, mut g, mut b, mut wt) = (0.0_f32, 0.0_f32, 0.0_f32, 0.0_f32);
+            let step = if rad > 6 { 2 } else { 1 };
+            let mut k = -rad;
+            while k <= rad {
+                let sy = (y as i32 + k).clamp(0, hu as i32 - 1) as usize;
+                let si = (sy * wu + x) * 4;
+                r += tmp_ref[si];
+                g += tmp_ref[si + 1];
+                b += tmp_ref[si + 2];
+                wt += 1.0;
+                k += step;
+            }
+            let oi = x * 4;
+            row_buf[oi] = (r / wt).round().clamp(0.0, 255.0) as u8;
+            row_buf[oi + 1] = (g / wt).round().clamp(0.0, 255.0) as u8;
+            row_buf[oi + 2] = (b / wt).round().clamp(0.0, 255.0) as u8;
+        }
+    });
+}
+
 fn apply_god_rays_software(buf: &mut [u8], frame: &EvaluatedFrameState) {
     let cfg = &frame.environment.god_rays;
     if !cfg.enabled || cfg.intensity <= 0.01 {
@@ -2071,19 +3225,20 @@ fn apply_god_rays_software(buf: &mut [u8], frame: &EvaluatedFrameState) {
     let (sx, sy) = project_point(sun_world, frame.camera_pos, frame.camera_target, frame.camera_fov, w, h)
         .map(|(x, y, _)| (x, y))
         .unwrap_or(((w as f64) * 0.72, (h as f64) * 0.22));
-    let dw = (w / 4).max(48) as usize;
-    let dh = (h / 4).max(32) as usize;
+    let dw = (w / 4).max(16) as usize;
+    let dh = (h / 4).max(16) as usize;
     let sun_x = (sx / w as f64) * (dw as f64);
     let sun_y = (sy / h as f64) * (dh as f64);
     let sun_rgb = parse_hex_rgb01(&frame.environment.sun_color);
-    let samples = cfg.samples.unwrap_or(20).clamp(8, 32);
+    let samples = cfg.samples.unwrap_or(16).clamp(8, 24);
     let decay = cfg.decay.clamp(0.75, 0.99);
     let density = cfg.density.clamp(0.1, 2.0);
     let intensity = cfg.intensity.clamp(0.0, 2.0);
     let mut rays = vec![0.0_f64; dw * dh];
 
-    for y in 0..dh {
-        for x in 0..dw {
+    let buf_ref: &[u8] = buf;
+    rays.par_chunks_mut(dw).enumerate().for_each(|(y, ray_row)| {
+        for (x, slot) in ray_row.iter_mut().enumerate() {
             let mut cx = x as f64;
             let mut cy = y as f64;
             let step_x = ((cx - sun_x) / (samples as f64)) * density;
@@ -2098,27 +3253,37 @@ fn apply_god_rays_software(buf: &mut [u8], frame: &EvaluatedFrameState) {
                 let fx = ((ix as f64 / dw as f64) * w as f64) as usize;
                 let fy = ((iy as f64 / dh as f64) * h as f64) as usize;
                 let si = (fy.min(h as usize - 1) * w as usize + fx.min(w as usize - 1)) * 4;
-                let lum = (0.2126 * buf[si] as f64 + 0.7152 * buf[si + 1] as f64 + 0.0722 * buf[si + 2] as f64) / 255.0;
+                let lum = (0.2126 * buf_ref[si] as f64 + 0.7152 * buf_ref[si + 1] as f64 + 0.0722 * buf_ref[si + 2] as f64) / 255.0;
                 if lum > 0.3 {
                     accum += lum * illum;
                 }
                 illum *= decay;
             }
-            rays[y * dw + x] = ((accum / samples as f64) * intensity * 1.7).min(1.0);
+            *slot = ((accum / samples as f64) * intensity * 1.7).min(1.0);
         }
-    }
+    });
 
-    for y in 0..(h as usize) {
-        let dy = ((y as f64 / h as f64) * dh as f64).min((dh - 1) as f64) as usize;
-        for x in 0..(w as usize) {
-            let dx = ((x as f64 / w as f64) * dw as f64).min((dw - 1) as f64) as usize;
-            let v = rays[dy * dw + dx] * 255.0;
-            let oi = (y * (w as usize) + x) * 4;
-            buf[oi] = ((buf[oi] as f64) + v * sun_rgb[0]).min(255.0) as u8;
-            buf[oi + 1] = ((buf[oi + 1] as f64) + v * sun_rgb[1]).min(255.0) as u8;
-            buf[oi + 2] = ((buf[oi + 2] as f64) + v * sun_rgb[2]).min(255.0) as u8;
+    let wu = w as usize;
+    let hu = h as usize;
+    buf.par_chunks_mut(wu * 4).enumerate().for_each(|(y, row_buf)| {
+        let fy = (y as f64 / hu as f64) * ((dh - 1) as f64);
+        let y0 = fy.floor() as usize;
+        let y1 = (y0 + 1).min(dh - 1);
+        let ty = fy - (y0 as f64);
+        for x in 0..wu {
+            let fx = (x as f64 / wu as f64) * ((dw - 1) as f64);
+            let x0 = fx.floor() as usize;
+            let x1 = (x0 + 1).min(dw - 1);
+            let tx = fx - (x0 as f64);
+            let v0 = rays[y0 * dw + x0] * (1.0 - tx) + rays[y0 * dw + x1] * tx;
+            let v1 = rays[y1 * dw + x0] * (1.0 - tx) + rays[y1 * dw + x1] * tx;
+            let v = (v0 * (1.0 - ty) + v1 * ty) * 255.0;
+            let oi = x * 4;
+            row_buf[oi] = ((row_buf[oi] as f64) + v * sun_rgb[0]).min(255.0) as u8;
+            row_buf[oi + 1] = ((row_buf[oi + 1] as f64) + v * sun_rgb[1]).min(255.0) as u8;
+            row_buf[oi + 2] = ((row_buf[oi + 2] as f64) + v * sun_rgb[2]).min(255.0) as u8;
         }
-    }
+    });
 }
 
 fn apply_bloom_software(buf: &mut [u8], w: u32, h: u32, threshold: f64, intensity: f64) {
@@ -2183,13 +3348,15 @@ fn apply_bloom_software(buf: &mut [u8], w: u32, h: u32, threshold: f64, intensit
     }
 
     let scale_int = intensity.clamp(0.0, 1.5);
-    for y in 0..(h as usize) {
-        let fy = (y as f64 / h as f64) * ((dh - 1) as f64);
+    let wu = w as usize;
+    let hu = h as usize;
+    buf.par_chunks_mut(wu * 4).enumerate().for_each(|(y, row_buf)| {
+        let fy = (y as f64 / hu as f64) * ((dh - 1) as f64);
         let y0 = fy.floor() as usize;
         let y1 = (y0 + 1).min(dh - 1);
         let ty = fy - (y0 as f64);
-        for x in 0..(w as usize) {
-            let fx = (x as f64 / w as f64) * ((dw - 1) as f64);
+        for x in 0..wu {
+            let fx = (x as f64 / wu as f64) * ((dw - 1) as f64);
             let x0 = fx.floor() as usize;
             let x1 = (x0 + 1).min(dw - 1);
             let tx = fx - (x0 as f64);
@@ -2203,12 +3370,12 @@ fn apply_bloom_software(buf: &mut [u8], w: u32, h: u32, threshold: f64, intensit
                 + (bright[i01 + 1] * (1.0 - tx) + bright[i11 + 1] * tx) * ty;
             let bb = (bright[i00 + 2] * (1.0 - tx) + bright[i10 + 2] * tx) * (1.0 - ty)
                 + (bright[i01 + 2] * (1.0 - tx) + bright[i11 + 2] * tx) * ty;
-            let oi = (y * (w as usize) + x) * 4;
-            buf[oi] = ((buf[oi] as f64) + br * scale_int).clamp(0.0, 255.0) as u8;
-            buf[oi + 1] = ((buf[oi + 1] as f64) + bg * scale_int).clamp(0.0, 255.0) as u8;
-            buf[oi + 2] = ((buf[oi + 2] as f64) + bb * scale_int).clamp(0.0, 255.0) as u8;
+            let oi = x * 4;
+            row_buf[oi] = ((row_buf[oi] as f64) + br * scale_int).clamp(0.0, 255.0) as u8;
+            row_buf[oi + 1] = ((row_buf[oi + 1] as f64) + bg * scale_int).clamp(0.0, 255.0) as u8;
+            row_buf[oi + 2] = ((row_buf[oi + 2] as f64) + bb * scale_int).clamp(0.0, 255.0) as u8;
         }
-    }
+    });
 }
 
 fn aces_tone_map(x: f64) -> f64 {
@@ -2221,6 +3388,7 @@ fn apply_cinema_post_process(
     h: u32,
     cfg: &PostProcessConfig,
     frame_index: u32,
+    ctx: Option<&mut RenderContext>,
 ) {
     let tone = cfg.tone_mapping.as_deref().unwrap_or("none");
     let exposure = cfg.exposure.unwrap_or(1.0);
@@ -2241,27 +3409,64 @@ fn apply_cinema_post_process(
         || grade.is_some();
 
     if needs_pass {
-        let copy = if ca > 0.001 { Some(buf.to_vec()) } else { None };
+        let wu = w as usize;
+        let hu = h as usize;
+        let (copy_slice, aces_lut_opt, vig_lut_opt): (Option<Vec<u8>>, Option<Vec<u8>>, Option<Vec<f32>>) =
+            if let Some(c) = ctx {
+                let cp = if ca > 0.001 {
+                    if c.copy_buf.len() < buf.len() {
+                        c.copy_buf.resize(buf.len(), 0);
+                    }
+                    c.copy_buf[..buf.len()].copy_from_slice(buf);
+                    Some(c.copy_buf[..buf.len()].to_vec())
+                } else {
+                    None
+                };
+                let vig = if vignette > 0.001 {
+                    let vkey = format!("{}x{}:{:.4}", w, h, vignette);
+                    if c.vignette_lut_key != vkey || c.vignette_lut.len() != wu * hu {
+                        c.vignette_lut.resize(wu * hu, 1.0);
+                        for y in 0..hu {
+                            let ny = (y as f64 / hu as f64) * 2.0 - 1.0;
+                            let ny2 = ny * ny;
+                            for x in 0..wu {
+                                let nx = (x as f64 / wu as f64) * 2.0 - 1.0;
+                                c.vignette_lut[y * wu + x] =
+                                    (1.0 - (nx * nx + ny2) * vignette * 0.45).max(0.1) as f32;
+                            }
+                        }
+                        c.vignette_lut_key = vkey;
+                    }
+                    Some(c.vignette_lut.clone())
+                } else {
+                    None
+                };
+                (cp, Some(c.aces_lut.clone()), vig)
+            } else {
+                let cp = if ca > 0.001 { Some(buf.to_vec()) } else { None };
+                (cp, None, None)
+            };
+
         let ca_px = (ca * 8.0).round() as i32;
-        let mut rng = Mulberry32::new(frame_index.wrapping_mul(7919).wrapping_add(1337));
         let sh = grade.and_then(|g| g.shadows_rgb).unwrap_or([1.0, 1.0, 1.0]);
         let mid = grade.and_then(|g| g.midtones_rgb).unwrap_or([1.0, 1.0, 1.0]);
         let hi = grade.and_then(|g| g.highlights_rgb).unwrap_or([1.0, 1.0, 1.0]);
+        let lut_scale = (LUT_SIZE - 1) as f64 / LUT_MAX_LINEAR;
 
-        for y in 0..(h as usize) {
-            let ny = (y as f64 / h as f64) * 2.0 - 1.0;
-            for x in 0..(w as usize) {
-                let i = (y * (w as usize) + x) * 4;
-                let mut r = buf[i] as f64 / 255.0;
-                let mut g = buf[i + 1] as f64 / 255.0;
-                let mut b = buf[i + 2] as f64 / 255.0;
+        buf.par_chunks_mut(wu * 4).enumerate().for_each(|(y, row_buf)| {
+            let ny = (y as f64 / hu as f64) * 2.0 - 1.0;
+            for x in 0..wu {
+                let i = x * 4;
+                let mut r = row_buf[i] as f64 / 255.0;
+                let mut g = row_buf[i + 1] as f64 / 255.0;
+                let mut b = row_buf[i + 2] as f64 / 255.0;
 
-                if let Some(ref src) = copy {
+                if let Some(ref src) = copy_slice {
                     if ca_px > 0 {
                         let rx = (x as i32 - ca_px).clamp(0, (w as i32) - 1) as usize;
                         let bx = (x as i32 + ca_px).clamp(0, (w as i32) - 1) as usize;
-                        r = src[(y * (w as usize) + rx) * 4] as f64 / 255.0;
-                        b = src[(y * (w as usize) + bx) * 4 + 2] as f64 / 255.0;
+                        r = src[(y * wu + rx) * 4] as f64 / 255.0;
+                        b = src[(y * wu + bx) * 4 + 2] as f64 / 255.0;
                     }
                 }
 
@@ -2269,9 +3474,18 @@ fn apply_cinema_post_process(
                 g *= exposure;
                 b *= exposure;
                 if tone == "aces" {
-                    r = aces_tone_map(r);
-                    g = aces_tone_map(g);
-                    b = aces_tone_map(b);
+                    if let Some(ref lut) = aces_lut_opt {
+                        let ri = (r * lut_scale).round().clamp(0.0, (LUT_SIZE - 1) as f64) as usize;
+                        let gi = (g * lut_scale).round().clamp(0.0, (LUT_SIZE - 1) as f64) as usize;
+                        let bi = (b * lut_scale).round().clamp(0.0, (LUT_SIZE - 1) as f64) as usize;
+                        r = lut[ri] as f64 / 255.0;
+                        g = lut[gi] as f64 / 255.0;
+                        b = lut[bi] as f64 / 255.0;
+                    } else {
+                        r = aces_tone_map(r);
+                        g = aces_tone_map(g);
+                        b = aces_tone_map(b);
+                    }
                 } else if tone == "reinhard" {
                     r /= 1.0 + r;
                     g /= 1.0 + g;
@@ -2297,24 +3511,29 @@ fn apply_cinema_post_process(
                 b = l + (b - l) * saturation;
 
                 if vignette > 0.001 {
-                    let nx = (x as f64 / w as f64) * 2.0 - 1.0;
-                    let vig = (1.0 - (nx * nx + ny * ny) * vignette * 0.45).max(0.1);
+                    let vig = if let Some(ref vlut) = vig_lut_opt {
+                        vlut[y * wu + x] as f64
+                    } else {
+                        let nx = (x as f64 / w as f64) * 2.0 - 1.0;
+                        (1.0 - (nx * nx + ny * ny) * vignette * 0.45).max(0.1)
+                    };
                     r *= vig;
                     g *= vig;
                     b *= vig;
                 }
                 if grain > 0.001 {
-                    let gn = (rng.next_f64() - 0.5) * grain * 0.16;
+                    let n_val = hash3i(x as i32, y as i32, frame_index as i32, 1337);
+                    let gn = (n_val - 0.5) * grain * 0.16;
                     r += gn;
                     g += gn;
                     b += gn;
                 }
 
-                buf[i] = (r * 255.0).round().clamp(0.0, 255.0) as u8;
-                buf[i + 1] = (g * 255.0).round().clamp(0.0, 255.0) as u8;
-                buf[i + 2] = (b * 255.0).round().clamp(0.0, 255.0) as u8;
+                row_buf[i] = (r * 255.0).round().clamp(0.0, 255.0) as u8;
+                row_buf[i + 1] = (g * 255.0).round().clamp(0.0, 255.0) as u8;
+                row_buf[i + 2] = (b * 255.0).round().clamp(0.0, 255.0) as u8;
             }
-        }
+        });
     }
 
     let lb = cfg.letterbox_aspect.unwrap_or(0.0);
@@ -2347,13 +3566,14 @@ fn render_layer_to_target(
     cam_pos: Vec3,
     cam_target: Vec3,
     pass: RenderPass,
+    base_dir: Option<&Path>,
 ) {
     match ev.kind.as_str() {
         "3d" => {
             if pass == RenderPass::Beauty {
                 draw_3d_ground_shadow(buf, frame, ev, ev.layer.ground_y.unwrap_or(-160.0));
             }
-            rasterize_3d_layer(buf, z_buf, frame, ev, shadow_map, cam_pos, cam_target, pass);
+            rasterize_3d_layer(buf, z_buf, frame, ev, shadow_map, cam_pos, cam_target, pass, base_dir);
             if !ev.evaluated_bones.is_empty() {
                 draw_skeleton_bones(buf, frame, &ev.evaluated_bones, ev.opacity, cam_pos, cam_target);
             }
@@ -2364,6 +3584,8 @@ fn render_layer_to_target(
                 draw_skeleton_bones(buf, frame, &ev.evaluated_bones, ev.opacity, cam_pos, cam_target);
             }
         }
+        "characterRig" => rasterize_character_rig(buf, z_buf, frame, ev, cam_pos, cam_target),
+        "video" => rasterize_video_layer(buf, frame, ev, cam_pos, cam_target, base_dir),
         "volume" => rasterize_volume_layer(buf, frame, ev, cam_pos, cam_target),
         "2.5d" => {
             let hw = ev.layer.width.unwrap_or(400.0) * ev.scale[0] * 0.5;
@@ -2580,38 +3802,134 @@ fn render_layer_to_target(
     }
 }
 
-/// Deterministic Tier-3 CPU RGBA software rasterizer for headless servers and Android Termux ARM64.
-pub fn render_frame_rgba_software(frame: &EvaluatedFrameState) -> Vec<u8> {
-    render_frame_rgba_software_pass(frame, RenderPass::Beauty)
+fn draw_captions_overlay(buf: &mut [u8], frame: &EvaluatedFrameState) {
+    let Some(cap) = frame.active_caption.as_ref() else {
+        return;
+    };
+    let cy = (frame.height as f64) * cap.position_y;
+    let base_px = ((cap.font_size * (frame.width as f64)) / 1280.0 * 0.72).max(12.0);
+    if cap.style == "subtitle-rail" {
+        draw_filled_rect(
+            buf,
+            frame.width,
+            frame.height,
+            0.0,
+            cy - base_px * 0.95,
+            frame.width as f64,
+            base_px * 1.9,
+            [18, 18, 20, 210],
+            None,
+        );
+    } else if cap.style == "editorial-box" {
+        let est_w = ((cap.text.len() as f64) * base_px * 0.62 + 36.0).min((frame.width as f64) - 24.0);
+        draw_filled_rect(
+            buf,
+            frame.width,
+            frame.height,
+            (frame.width as f64 - est_w) * 0.5,
+            cy - base_px,
+            est_w,
+            base_px * 2.0,
+            [24, 27, 32, 235],
+            Some([245, 245, 240, 60]),
+        );
+    }
+
+    if cap.words.is_empty() {
+        let col = parse_hex_rgba(&cap.color, 1.0);
+        draw_ttf_or_bitmap_text(
+            buf,
+            frame.width,
+            frame.height,
+            &cap.text,
+            (frame.width as f64) * 0.5,
+            cy,
+            base_px,
+            col,
+            true,
+            if cap.style == "word-pop-stroke" { Some([0, 0, 0, 255]) } else { None },
+            None,
+        );
+        return;
+    }
+
+    let space_adv = (base_px * 0.34).max(5.0);
+    let mut layouts = Vec::with_capacity(cap.words.len());
+    let mut total_w = 0.0_f64;
+    for (idx, cw) in cap.words.iter().enumerate() {
+        let label = cw.word.to_uppercase();
+        let mult = if cw.active { cw.pop_scale.max(1.0) } else { 1.0 };
+        let fpx = (base_px * mult).max(12.0);
+        let adv = (label.chars().count() as f64) * fpx * 0.62;
+        total_w += adv;
+        if idx + 1 < cap.words.len() {
+            total_w += space_adv;
+        }
+        layouts.push((cw, label, fpx, adv));
+    }
+
+    let mut cursor_x = (frame.width as f64) * 0.5 - total_w * 0.5;
+    for (cw, label, fpx, adv) in layouts {
+        let col = if !cw.active {
+            [255, 255, 255, 255]
+        } else if cw.emphasis == "alert" {
+            parse_hex_rgba(&cap.alert_color, 1.0)
+        } else {
+            parse_hex_rgba(&cap.highlight_color, 1.0)
+        };
+        draw_ttf_or_bitmap_text(
+            buf,
+            frame.width,
+            frame.height,
+            &label,
+            cursor_x + adv * 0.5,
+            cy,
+            fpx,
+            col,
+            true,
+            Some([0, 0, 0, 255]),
+            None,
+        );
+        cursor_x += adv + space_adv;
+    }
 }
 
-pub fn render_frame_rgba_software_pass(frame: &EvaluatedFrameState, pass: RenderPass) -> Vec<u8> {
+fn render_single_pass_into(
+    buf: &mut [u8],
+    z_buf: &mut [f64],
+    frame: &EvaluatedFrameState,
+    pass: RenderPass,
+    base_dir: Option<&Path>,
+    include_captions: bool,
+    mut ctx: Option<&mut RenderContext>,
+) {
     let pixel_count = (frame.width as usize) * (frame.height as usize);
-    let mut buf = vec![0u8; pixel_count * 4];
-    let mut z_buf = vec![f64::INFINITY; pixel_count];
+    for z in &mut z_buf[..pixel_count] {
+        *z = f64::INFINITY;
+    }
 
     if pass != RenderPass::Beauty {
-        let bg: [u8; 4] = if pass == RenderPass::Silhouette { [0, 0, 0, 255] } else { [11, 12, 16, 255] };
+        let bg: [u8; 4] = if pass == RenderPass::Silhouette { [0, 0, 0, 255] } else { [18, 18, 20, 255] };
         for chunk in buf.chunks_exact_mut(4) {
             chunk.copy_from_slice(&bg);
         }
     } else {
         let sky_top = parse_hex_rgba(&frame.environment.sky_top_color, 1.0);
         let sky_bot = parse_hex_rgba(&frame.environment.sky_bottom_color, 1.0);
-        for y in 0..frame.height {
-            let t = if frame.height > 1 { (y as f64) / ((frame.height - 1) as f64) } else { 0.0 };
+        let w = frame.width as usize;
+        let h = frame.height as usize;
+        buf.par_chunks_mut(w * 4).enumerate().for_each(|(y, row_buf)| {
+            let t = if h > 1 { (y as f64) / ((h - 1) as f64) } else { 0.0 };
             let row_col = [
                 ((sky_top[0] as f64) + ((sky_bot[0] as f64) - (sky_top[0] as f64)) * t).round() as u8,
                 ((sky_top[1] as f64) + ((sky_bot[1] as f64) - (sky_top[1] as f64)) * t).round() as u8,
                 ((sky_top[2] as f64) + ((sky_bot[2] as f64) - (sky_top[2] as f64)) * t).round() as u8,
                 255,
             ];
-            let row_start = (y as usize) * (frame.width as usize) * 4;
-            for x in 0..(frame.width as usize) {
-                let idx = row_start + x * 4;
-                buf[idx..idx + 4].copy_from_slice(&row_col);
+            for chunk in row_buf.chunks_exact_mut(4) {
+                chunk.copy_from_slice(&row_col);
             }
-        }
+        });
     }
 
     let shadow_map = if pass == RenderPass::Beauty {
@@ -2636,7 +3954,7 @@ pub fn render_frame_rgba_software_pass(frame: &EvaluatedFrameState, pass: Render
                 {
                     continue;
                 }
-                rasterize_3d_layer(&mut refl_buf, &mut refl_z, frame, ev, None, refl_cam, refl_tgt, RenderPass::Beauty);
+                rasterize_3d_layer(&mut refl_buf, &mut refl_z, frame, ev, None, refl_cam, refl_tgt, RenderPass::Beauty, base_dir);
             } else if ev.kind == "2.7d" {
                 rasterize_27d_stickman(&mut refl_buf, frame, ev, refl_cam, refl_tgt);
             }
@@ -2658,23 +3976,26 @@ pub fn render_frame_rgba_software_pass(frame: &EvaluatedFrameState, pass: Render
     }
 
     for ev in &frame.layers {
-        if let Some(mask) = ev.layer.mask.as_ref() {
-            if let Some(mask_target) = by_id.get(mask.target_layer_id.as_str()) {
+        let mask_info = ev.layer.mask.as_ref().map(|m| (m.target_layer_id.as_str(), m.mode.as_str())).or_else(|| {
+            ev.layer.track_matte.as_ref().and_then(|tm| tm.matte_layer_id.as_deref().map(|id| (id, tm.mode.as_str())))
+        });
+        if let Some((mask_target_id, mask_mode)) = mask_info {
+            if let Some(mask_target) = by_id.get(mask_target_id) {
                 let mut work_buf = vec![0u8; pixel_count * 4];
                 let mut mask_buf = vec![0u8; pixel_count * 4];
-                let mut temp_z1 = z_buf.clone();
-                let mut temp_z2 = z_buf.clone();
-                render_layer_to_target(&mut work_buf, &mut temp_z1, frame, ev, shadow_map.as_ref(), frame.camera_pos, frame.camera_target, pass);
-                render_layer_to_target(&mut mask_buf, &mut temp_z2, frame, mask_target, shadow_map.as_ref(), frame.camera_pos, frame.camera_target, pass);
+                let mut temp_z1 = z_buf.to_vec();
+                let mut temp_z2 = z_buf.to_vec();
+                render_layer_to_target(&mut work_buf, &mut temp_z1, frame, ev, shadow_map.as_ref(), frame.camera_pos, frame.camera_target, pass, base_dir);
+                render_layer_to_target(&mut mask_buf, &mut temp_z2, frame, mask_target, shadow_map.as_ref(), frame.camera_pos, frame.camera_target, pass, base_dir);
                 for i in (0..buf.len()).step_by(4) {
                     if work_buf[i + 3] == 0 {
                         continue;
                     }
                     let mut ma = mask_buf[i + 3] as f64 / 255.0;
-                    if mask.mode == "luma" {
+                    if mask_mode == "luma" {
                         let lum = (0.2126 * mask_buf[i] as f64 + 0.7152 * mask_buf[i + 1] as f64 + 0.0722 * mask_buf[i + 2] as f64) / 255.0;
                         ma *= lum;
-                    } else if mask.mode == "alphaInverted" {
+                    } else if mask_mode == "alphaInverted" {
                         ma = 1.0 - ma;
                     }
                     let sa = (work_buf[i + 3] as f64 / 255.0) * ma;
@@ -2688,15 +4009,21 @@ pub fn render_frame_rgba_software_pass(frame: &EvaluatedFrameState, pass: Render
                 continue;
             }
         }
-        render_layer_to_target(&mut buf, &mut z_buf, frame, ev, shadow_map.as_ref(), frame.camera_pos, frame.camera_target, pass);
+        render_layer_to_target(buf, z_buf, frame, ev, shadow_map.as_ref(), frame.camera_pos, frame.camera_target, pass, base_dir);
     }
 
     if pass == RenderPass::Beauty {
-        apply_god_rays_software(&mut buf, frame);
+        if frame.environment.ssao.enabled {
+            apply_ssao_software(buf, z_buf, frame.width, frame.height, &frame.environment.ssao, ctx.as_deref_mut());
+        }
+        if let Some(ref dof) = frame.dof {
+            apply_dof_software(buf, z_buf, frame.width, frame.height, dof, ctx.as_deref_mut());
+        }
+        apply_god_rays_software(buf, frame);
 
         if frame.environment.bloom.enabled && frame.environment.bloom.intensity > 0.01 {
             apply_bloom_software(
-                &mut buf,
+                buf,
                 frame.width,
                 frame.height,
                 frame.environment.bloom.threshold,
@@ -2704,31 +4031,302 @@ pub fn render_frame_rgba_software_pass(frame: &EvaluatedFrameState, pass: Render
             );
         }
 
-        apply_cinema_post_process(&mut buf, frame.width, frame.height, &frame.environment.post_process, frame.frame_index);
+        apply_cinema_post_process(buf, frame.width, frame.height, &frame.environment.post_process, frame.frame_index, ctx);
 
-        if let Some(cap) = frame.active_caption.as_ref() {
-            let cy = (frame.height as f64) * cap.position_y;
-            let font_px = ((cap.font_size * (frame.width as f64)) / 1280.0 * 0.72).max(12.0);
-            let col = parse_hex_rgba(&cap.color, 1.0);
-            draw_ttf_or_bitmap_text(
-                &mut buf,
+        if include_captions {
+            draw_captions_overlay(buf, frame);
+        }
+    }
+}
+
+fn composite_transition_frames(
+    out_buf: &mut [u8],
+    out_scene: &[u8],
+    in_scene: &[u8],
+    w: u32,
+    h: u32,
+    t_type: &str,
+    p_raw: f64,
+    direction: &str,
+    frame_index: u32,
+) {
+    let p = p_raw.clamp(0.0, 1.0);
+    let inv = 1.0 - p;
+    let wu = w as usize;
+    let hu = h as usize;
+
+    match t_type {
+        "crossDissolve" => {
+            for i in (0..out_buf.len()).step_by(4) {
+                out_buf[i] = (out_scene[i] as f64 * inv + in_scene[i] as f64 * p).round() as u8;
+                out_buf[i + 1] = (out_scene[i + 1] as f64 * inv + in_scene[i + 1] as f64 * p).round() as u8;
+                out_buf[i + 2] = (out_scene[i + 2] as f64 * inv + in_scene[i + 2] as f64 * p).round() as u8;
+                out_buf[i + 3] = 255;
+            }
+        }
+        "whipPan" => {
+            let horiz = direction == "left" || direction == "right";
+            let sign: i32 = if direction == "right" || direction == "down" { 1 } else { -1 };
+            let out_shift_x = if horiz { (p * wu as f64).round() as i32 * sign } else { 0 };
+            let in_shift_x = if horiz { out_shift_x - (wu as i32) * sign } else { 0 };
+            let out_shift_y = if horiz { 0 } else { (p * hu as f64).round() as i32 * sign };
+            let in_shift_y = if horiz { 0 } else { out_shift_y - (hu as i32) * sign };
+            let blur_span = ((p * std::f64::consts::PI).sin() * (if horiz { wu } else { hu } as f64 * 0.04)).round() as i32;
+            for y in 0..hu {
+                for x in 0..wu {
+                    let (mut r, mut g, mut b) = (0_u32, 0_u32, 0_u32);
+                    for k in -2..=2 {
+                        let sx = x as i32 + if horiz { k * (blur_span / 2) } else { 0 };
+                        let sy = y as i32 + if horiz { 0 } else { k * (blur_span / 2) };
+                        let ox = sx - out_shift_x;
+                        let oy = sy - out_shift_y;
+                        let (src, px, py) = if ox >= 0 && ox < wu as i32 && oy >= 0 && oy < hu as i32 {
+                            (out_scene, ox as usize, oy as usize)
+                        } else {
+                            (
+                                in_scene,
+                                (sx - in_shift_x).clamp(0, wu as i32 - 1) as usize,
+                                (sy - in_shift_y).clamp(0, hu as i32 - 1) as usize,
+                            )
+                        };
+                        let idx = (py * wu + px) * 4;
+                        r += src[idx] as u32;
+                        g += src[idx + 1] as u32;
+                        b += src[idx + 2] as u32;
+                    }
+                    let oi = (y * wu + x) * 4;
+                    out_buf[oi] = (r / 5) as u8;
+                    out_buf[oi + 1] = (g / 5) as u8;
+                    out_buf[oi + 2] = (b / 5) as u8;
+                    out_buf[oi + 3] = 255;
+                }
+            }
+        }
+        "zoomThrough" => {
+            let out_zoom = 1.0 + p * 0.85;
+            let in_zoom = 1.6 - p * 0.6;
+            let cx = wu as f64 * 0.5;
+            let cy = hu as f64 * 0.5;
+            for y in 0..hu {
+                for x in 0..wu {
+                    let ox = (cx + (x as f64 - cx) / out_zoom).round().clamp(0.0, (wu - 1) as f64) as usize;
+                    let oy = (cy + (y as f64 - cy) / out_zoom).round().clamp(0.0, (hu - 1) as f64) as usize;
+                    let ix = (cx + (x as f64 - cx) / in_zoom).round().clamp(0.0, (wu - 1) as f64) as usize;
+                    let iy = (cy + (y as f64 - cy) / in_zoom).round().clamp(0.0, (hu - 1) as f64) as usize;
+                    let o_idx = (oy * wu + ox) * 4;
+                    let i_idx = (iy * wu + ix) * 4;
+                    let dst = (y * wu + x) * 4;
+                    out_buf[dst] = (out_scene[o_idx] as f64 * inv + in_scene[i_idx] as f64 * p).round() as u8;
+                    out_buf[dst + 1] = (out_scene[o_idx + 1] as f64 * inv + in_scene[i_idx + 1] as f64 * p).round() as u8;
+                    out_buf[dst + 2] = (out_scene[o_idx + 2] as f64 * inv + in_scene[i_idx + 2] as f64 * p).round() as u8;
+                    out_buf[dst + 3] = 255;
+                }
+            }
+        }
+        "lumaWipe" => {
+            for i in (0..out_buf.len()).step_by(4) {
+                let lum = (0.2126 * out_scene[i] as f64 + 0.7152 * out_scene[i + 1] as f64 + 0.0722 * out_scene[i + 2] as f64) / 255.0;
+                let blend = ((p * 1.15 - lum + 0.15) / 0.18).clamp(0.0, 1.0);
+                out_buf[i] = (out_scene[i] as f64 * (1.0 - blend) + in_scene[i] as f64 * blend).round() as u8;
+                out_buf[i + 1] = (out_scene[i + 1] as f64 * (1.0 - blend) + in_scene[i + 1] as f64 * blend).round() as u8;
+                out_buf[i + 2] = (out_scene[i + 2] as f64 * (1.0 - blend) + in_scene[i + 2] as f64 * blend).round() as u8;
+                out_buf[i + 3] = 255;
+            }
+        }
+        "flashCut" => {
+            let flash = (p * std::f64::consts::PI).sin() * 190.0;
+            for i in (0..out_buf.len()).step_by(4) {
+                let br = out_scene[i] as f64 * inv + in_scene[i] as f64 * p;
+                let bg = out_scene[i + 1] as f64 * inv + in_scene[i + 1] as f64 * p;
+                let bb = out_scene[i + 2] as f64 * inv + in_scene[i + 2] as f64 * p;
+                out_buf[i] = (br + flash).round().clamp(0.0, 255.0) as u8;
+                out_buf[i + 1] = (bg + flash * 0.96).round().clamp(0.0, 255.0) as u8;
+                out_buf[i + 2] = (bb + flash * 0.88).round().clamp(0.0, 255.0) as u8;
+                out_buf[i + 3] = 255;
+            }
+        }
+        _ => {
+            let mut rng = Mulberry32::new(frame_index.wrapping_mul(997).wrapping_add((p * 1000.0).round() as u32));
+            let slice_h = ((hu as f64) / 18.0).round().max(6.0) as usize;
+            let p_dec = (p * 10.0).round() as usize;
+            for y in 0..hu {
+                let slice_idx = y / slice_h;
+                let jitter = ((rng.next_f64() - 0.5) * 48.0 * (p * std::f64::consts::PI).sin()) as i32;
+                let pick_in = (slice_idx * 17 + p_dec) % 10 < p_dec;
+                let src = if pick_in { in_scene } else { out_scene };
+                for x in 0..wu {
+                    let sx = (x as i32 + jitter).clamp(0, wu as i32 - 1) as usize;
+                    let si = (y * wu + sx) * 4;
+                    let di = (y * wu + x) * 4;
+                    out_buf[di] = src[si];
+                    out_buf[di + 1] = src[si + 1];
+                    out_buf[di + 2] = src[si + 2];
+                    out_buf[di + 3] = 255;
+                }
+            }
+        }
+    }
+}
+
+/// Deterministic Tier-3 CPU RGBA software rasterizer for headless servers and Android Termux ARM64.
+pub fn render_frame_rgba_software(frame: &EvaluatedFrameState) -> Vec<u8> {
+    render_frame_rgba_software_pass(frame, RenderPass::Beauty)
+}
+
+pub fn render_frame_rgba_software_pass(frame: &EvaluatedFrameState, pass: RenderPass) -> Vec<u8> {
+    let pixel_count = (frame.width as usize) * (frame.height as usize);
+    let mut buf = vec![0u8; pixel_count * 4];
+    let mut z_buf = vec![f64::INFINITY; pixel_count];
+    render_single_pass_into(&mut buf, &mut z_buf, frame, pass, None, true, None);
+    buf
+}
+
+pub fn render_frame_rgba_with_context<'a>(
+    ctx: &'a mut RenderContext,
+    frame: &EvaluatedFrameState,
+    pass: RenderPass,
+    base_dir: Option<&Path>,
+) -> &'a [u8] {
+    ctx.ensure_size(frame.width, frame.height);
+    let mut buf = std::mem::take(&mut ctx.buf);
+    let mut z_buf = std::mem::take(&mut ctx.z_buf);
+    render_single_pass_into(&mut buf, &mut z_buf, frame, pass, base_dir, true, Some(ctx));
+    ctx.buf = buf;
+    ctx.z_buf = z_buf;
+    &ctx.buf
+}
+
+pub fn render_project_frame_rgba_with_context(
+    ctx: &mut RenderContext,
+    project: &KinetaProject,
+    frame_index: u32,
+    prebaked_physics: Option<&HashMap<String, (Vec3, Vec3)>>,
+    pass: RenderPass,
+    base_dir: Option<&Path>,
+) -> Vec<u8> {
+    let frame = evaluate_frame_with_options(project, frame_index, prebaked_physics, 0.0, None);
+    let pixel_count = (frame.width as usize) * (frame.height as usize);
+    let has_transition = pass == RenderPass::Beauty && frame.active_transition.is_some();
+    let has_mb = pass == RenderPass::Beauty
+        && frame
+            .motion_blur
+            .as_ref()
+            .and_then(|m| m.enabled)
+            .unwrap_or(false)
+        && frame
+            .motion_blur
+            .as_ref()
+            .and_then(|m| m.samples)
+            .unwrap_or(4)
+            > 1;
+
+    if has_transition || has_mb {
+        return render_project_frame_rgba(project, frame_index, prebaked_physics, pass, base_dir);
+    }
+
+    ctx.ensure_size(frame.width, frame.height);
+    let mut buf = std::mem::take(&mut ctx.buf);
+    let mut z_buf = std::mem::take(&mut ctx.z_buf);
+    if buf.len() < pixel_count * 4 {
+        buf.resize(pixel_count * 4, 0);
+    }
+    if z_buf.len() < pixel_count {
+        z_buf.resize(pixel_count, f64::INFINITY);
+    }
+    render_single_pass_into(
+        &mut buf[..pixel_count * 4],
+        &mut z_buf[..pixel_count],
+        &frame,
+        pass,
+        base_dir,
+        true,
+        Some(ctx),
+    );
+    let out = buf[..pixel_count * 4].to_vec();
+    ctx.buf = buf;
+    ctx.z_buf = z_buf;
+    out
+}
+
+pub fn render_project_frame_rgba(
+    project: &KinetaProject,
+    frame_index: u32,
+    prebaked_physics: Option<&HashMap<String, (Vec3, Vec3)>>,
+    pass: RenderPass,
+    base_dir: Option<&Path>,
+) -> Vec<u8> {
+    let frame = evaluate_frame_with_options(project, frame_index, prebaked_physics, 0.0, None);
+    let pixel_count = (frame.width as usize) * (frame.height as usize);
+    let mut out_buf = vec![0u8; pixel_count * 4];
+    let mut z_buf = vec![f64::INFINITY; pixel_count];
+
+    if pass == RenderPass::Beauty {
+        if let Some(ref trans) = frame.active_transition {
+            let mut out_scene = vec![0u8; pixel_count * 4];
+            let mut in_scene = vec![0u8; pixel_count * 4];
+            let eval_in = evaluate_frame_with_options(
+                project,
+                frame_index,
+                prebaked_physics,
+                0.0,
+                Some(trans.incoming_scene_index),
+            );
+            render_single_pass_into(&mut out_scene, &mut z_buf, &frame, pass, base_dir, false, None);
+            render_single_pass_into(&mut in_scene, &mut z_buf, &eval_in, pass, base_dir, false, None);
+            composite_transition_frames(
+                &mut out_buf,
+                &out_scene,
+                &in_scene,
                 frame.width,
                 frame.height,
-                &cap.text,
-                (frame.width as f64) * 0.5,
-                cy,
-                font_px,
-                col,
-                true,
-                if cap.style == "word-pop-stroke" {
-                    Some([0, 0, 0, 255])
-                } else {
-                    None
-                },
-                None,
+                &trans.transition_type,
+                trans.eased_progress,
+                &trans.direction,
+                frame_index,
             );
+            draw_captions_overlay(&mut out_buf, &frame);
+            return out_buf;
+        }
+
+        if let Some(ref mb) = frame.motion_blur {
+            let samples = if mb.enabled.unwrap_or(false) {
+                mb.samples.unwrap_or(4).clamp(2, 8)
+            } else {
+                1
+            };
+            if samples > 1 {
+                let shutter_frac = (mb.shutter_angle.unwrap_or(180.0) / 360.0).clamp(0.05, 1.0);
+                let mut accum = vec![0.0_f64; pixel_count * 3];
+                let mut sub_buf = vec![0u8; pixel_count * 4];
+                for s in 0..samples {
+                    let sub_off = -shutter_frac * 0.5 + (s as f64 / (samples - 1) as f64) * shutter_frac;
+                    let sub_eval = evaluate_frame_with_options(
+                        project,
+                        frame_index,
+                        prebaked_physics,
+                        sub_off,
+                        None,
+                    );
+                    render_single_pass_into(&mut sub_buf, &mut z_buf, &sub_eval, pass, base_dir, false, None);
+                    for (px_i, chunk) in sub_buf.chunks_exact(4).enumerate() {
+                        accum[px_i * 3] += chunk[0] as f64;
+                        accum[px_i * 3 + 1] += chunk[1] as f64;
+                        accum[px_i * 3 + 2] += chunk[2] as f64;
+                    }
+                }
+                let inv_s = 1.0 / (samples as f64);
+                for (px_i, chunk) in out_buf.chunks_exact_mut(4).enumerate() {
+                    chunk[0] = (accum[px_i * 3] * inv_s).round() as u8;
+                    chunk[1] = (accum[px_i * 3 + 1] * inv_s).round() as u8;
+                    chunk[2] = (accum[px_i * 3 + 2] * inv_s).round() as u8;
+                    chunk[3] = 255;
+                }
+                draw_captions_overlay(&mut out_buf, &frame);
+                return out_buf;
+            }
         }
     }
 
-    buf
+    render_single_pass_into(&mut out_buf, &mut z_buf, &frame, pass, base_dir, true, None);
+    out_buf
 }

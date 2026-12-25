@@ -38,6 +38,50 @@ const VALID_PROCEDURAL_TEXTURES = new Set([
   'brick',
   'waterRipple',
   'grid',
+  'parchment',
+  'concrete',
+  'fabric',
+  'brushedMetal',
+  'grass',
+]);
+const VALID_CHARACTER_STYLES = new Set(['2.7d-toon', '3d-stylized', 'stickman-3d']);
+const VALID_CHARACTER_EXPRESSIONS = new Set([
+  'neutral',
+  'happy',
+  'excited',
+  'thinking',
+  'surprised',
+  'sad',
+  'serious',
+  'worried',
+  'shock',
+]);
+const VALID_CHARACTER_POSES = new Set([
+  'idle',
+  'stand',
+  'walk',
+  'wave',
+  'point',
+  'celebrate',
+  'shrug',
+  'typing',
+  'shock',
+  'drill',
+]);
+const VALID_TRANSITION_TYPES = new Set([
+  'cut',
+  'crossDissolve',
+  'whipPan',
+  'zoomThrough',
+  'lumaWipe',
+  'flashCut',
+  'glitchCut',
+]);
+const VALID_AUDIO_MASTER_PRESETS = new Set([
+  'none',
+  'shorts-punchy',
+  'podcast-clean',
+  'cinema-warm',
 ]);
 const VALID_MASK_MODES = new Set(['alpha', 'alphaInverted', 'luma']);
 const VALID_MESH_TYPES = new Set([
@@ -276,6 +320,44 @@ function validateEnvironment(
       }
     }
   }
+  if (env.ssao !== undefined) {
+    if (!isRecord(env.ssao)) {
+      issues.push({
+        path: `${path}.ssao`,
+        severity: 'error',
+        message: 'environment.ssao must be an object.',
+        suggestion: 'Set "ssao": { "enabled": true, "radius": 28, "intensity": 0.45 }.',
+      });
+    } else {
+      if (typeof env.ssao.enabled !== 'boolean') {
+        issues.push({
+          path: `${path}.ssao.enabled`,
+          severity: 'error',
+          message: 'environment.ssao.enabled must be a boolean.',
+          suggestion: 'Set "enabled": true.',
+        });
+      }
+      if (env.ssao.radius !== undefined && (!isFiniteNum(env.ssao.radius) || env.ssao.radius <= 0)) {
+        issues.push({
+          path: `${path}.ssao.radius`,
+          severity: 'error',
+          message: 'environment.ssao.radius must be > 0.',
+          suggestion: 'Set "radius": 28.',
+        });
+      }
+      if (
+        env.ssao.intensity !== undefined &&
+        (!isFiniteNum(env.ssao.intensity) || env.ssao.intensity < 0 || env.ssao.intensity > 3)
+      ) {
+        issues.push({
+          path: `${path}.ssao.intensity`,
+          severity: 'error',
+          message: 'environment.ssao.intensity must be between 0 and 3.',
+          suggestion: 'Set "intensity": 0.45.',
+        });
+      }
+    }
+  }
   if (env.postProcess !== undefined) {
     if (!isRecord(env.postProcess)) {
       issues.push({
@@ -347,14 +429,31 @@ function validateMaterial(mat: unknown, path: string, issues: ValidationIssue[])
       suggestion: 'Set "ior": 1.45.',
     });
   }
+  if (mat.albedoMap !== undefined && (typeof mat.albedoMap !== 'string' || !mat.albedoMap.trim())) {
+    issues.push({
+      path: `${path}.albedoMap`,
+      severity: 'error',
+      message: 'material.albedoMap must be a non-empty file path or data URI string.',
+      suggestion: 'Set "albedoMap": "assets/textures/brick.png".',
+    });
+  }
   if (mat.proceduralTexture !== undefined) {
     const pt = mat.proceduralTexture;
-    if (!isRecord(pt)) {
+    if (typeof pt === 'string') {
+      if (!VALID_PROCEDURAL_TEXTURES.has(pt)) {
+        issues.push({
+          path: `${path}.proceduralTexture`,
+          severity: 'error',
+          message: `Unsupported proceduralTexture "${pt}".`,
+          suggestion: `Use one of: ${Array.from(VALID_PROCEDURAL_TEXTURES).join(', ')}.`,
+        });
+      }
+    } else if (!isRecord(pt)) {
       issues.push({
         path: `${path}.proceduralTexture`,
         severity: 'error',
-        message: 'material.proceduralTexture must be an object.',
-        suggestion: 'Set { "type": "perlin", "scale": 0.04, "colorA": "#2B303B", "colorB": "#6E7787", "seed": 11 }.',
+        message: 'material.proceduralTexture must be a preset name string or configuration object.',
+        suggestion: 'Set "proceduralTexture": "wood" or { "type": "perlin", "scale": 0.04, "colorA": "#2B303B", "colorB": "#6E7787", "seed": 11 }.',
       });
     } else {
       if (!VALID_PROCEDURAL_TEXTURES.has(String(pt.type))) {
@@ -365,7 +464,7 @@ function validateMaterial(mat: unknown, path: string, issues: ValidationIssue[])
           suggestion: `Use one of: ${Array.from(VALID_PROCEDURAL_TEXTURES).join(', ')}.`,
         });
       }
-      if (!isFiniteNum(pt.scale) || pt.scale <= 0) {
+      if (pt.scale !== undefined && (!isFiniteNum(pt.scale) || pt.scale <= 0)) {
         issues.push({
           path: `${path}.proceduralTexture.scale`,
           severity: 'error',
@@ -373,7 +472,10 @@ function validateMaterial(mat: unknown, path: string, issues: ValidationIssue[])
           suggestion: 'Set "scale": 0.05.',
         });
       }
-      if (!isHexColor(pt.colorA) || !isHexColor(pt.colorB)) {
+      if (
+        (pt.colorA !== undefined && !isHexColor(pt.colorA)) ||
+        (pt.colorB !== undefined && !isHexColor(pt.colorB))
+      ) {
         issues.push({
           path: `${path}.proceduralTexture.colorA`,
           severity: 'error',
@@ -947,10 +1049,27 @@ export function validateKinetaProject(input: unknown): ValidationResult {
                 suggestion: 'Set "reverb": 0.25.',
               });
             }
+            if (track.masterPreset !== undefined && !VALID_AUDIO_MASTER_PRESETS.has(String(track.masterPreset))) {
+              issues.push({
+                path: `${tPath}.masterPreset`,
+                severity: 'error',
+                message: `Unsupported audio masterPreset "${String(track.masterPreset)}".`,
+                suggestion: 'Use "none", "shorts-punchy", "podcast-clean", or "cinema-warm".',
+              });
+            }
           }
         });
       }
     }
+  }
+
+  if (input.audioMasterPreset !== undefined && !VALID_AUDIO_MASTER_PRESETS.has(String(input.audioMasterPreset))) {
+    issues.push({
+      path: 'audioMasterPreset',
+      severity: 'error',
+      message: `Unsupported project audioMasterPreset "${String(input.audioMasterPreset)}".`,
+      suggestion: 'Use "none", "shorts-punchy", "podcast-clean", or "cinema-warm".',
+    });
   }
 
   if (input.wordTimeline !== undefined) {
@@ -1079,6 +1198,26 @@ export function validateKinetaProject(input: unknown): ValidationResult {
       if (scene.camera !== undefined) {
         validateCamera(scene.camera, `${sPath}.camera`, issues);
       }
+      if (scene.transitionOut !== undefined) {
+        if (!isRecord(scene.transitionOut) || !VALID_TRANSITION_TYPES.has(String(scene.transitionOut.type))) {
+          issues.push({
+            path: `${sPath}.transitionOut.type`,
+            severity: 'error',
+            message: `Unsupported transitionOut.type "${isRecord(scene.transitionOut) ? String(scene.transitionOut.type) : String(scene.transitionOut)}".`,
+            suggestion: 'Use "cut", "crossDissolve", "whipPan", "zoomThrough", "lumaWipe", "flashCut", or "glitchCut".',
+          });
+        } else {
+          const dur = scene.transitionOut.durationSeconds ?? scene.transitionOut.durationSec;
+          if (dur !== undefined && (!isFiniteNum(dur) || dur < 0)) {
+            issues.push({
+              path: `${sPath}.transitionOut.durationSeconds`,
+              severity: 'error',
+              message: 'transitionOut.durationSeconds must be >= 0.',
+              suggestion: 'Set "durationSeconds": 0.35.',
+            });
+          }
+        }
+      }
       if (scene.timeRemap !== undefined) {
         if (!isRecord(scene.timeRemap)) {
           issues.push({
@@ -1198,12 +1337,13 @@ export function validateKinetaProject(input: unknown): ValidationResult {
           }
         }
 
-        if (!['2d', '2.5d', '2.7d', '3d', 'particles', 'volume'].includes(String(layer.kind))) {
+        const resolvedKind = String(layer.kind ?? layer.type ?? '');
+        if (!['2d', '2.5d', '2.7d', '3d', 'particles', 'volume', 'characterRig', 'video'].includes(resolvedKind)) {
           issues.push({
             path: `${lPath}.kind`,
             severity: 'error',
-            message: `Invalid layer kind "${String(layer.kind)}".`,
-            suggestion: 'Set kind to "2d", "2.5d", "2.7d", "3d", "particles", or "volume".',
+            message: `Invalid layer kind "${resolvedKind}".`,
+            suggestion: 'Set kind to "2d", "2.5d", "2.7d", "3d", "particles", "volume", "characterRig", or "video".',
           });
         }
 
@@ -1244,7 +1384,7 @@ export function validateKinetaProject(input: unknown): ValidationResult {
         }
 
         if (
-          layer.kind === '2d' &&
+          resolvedKind === '2d' &&
           !isRecord(layer.text) &&
           !isRecord(layer.vector) &&
           !isRecord(layer.chart) &&
@@ -1258,7 +1398,7 @@ export function validateKinetaProject(input: unknown): ValidationResult {
           });
         }
 
-        if (layer.kind === '2.5d') {
+        if (resolvedKind === '2.5d') {
           if (!isFiniteNum(layer.width) || !isFiniteNum(layer.height)) {
             issues.push({
               path: `${lPath}.width`,
@@ -1269,7 +1409,7 @@ export function validateKinetaProject(input: unknown): ValidationResult {
           }
         }
 
-        if (layer.kind === '2.7d') {
+        if (resolvedKind === '2.7d') {
           if (!['full', 'cylindrical-y', 'none'].includes(String(layer.billboard))) {
             issues.push({
               path: `${lPath}.billboard`,
@@ -1315,7 +1455,7 @@ export function validateKinetaProject(input: unknown): ValidationResult {
           }
         }
 
-        if (layer.kind === '3d') {
+        if (resolvedKind === '3d') {
           const mt = String(layer.meshType);
           if (!VALID_MESH_TYPES.has(mt)) {
             issues.push({
@@ -1453,7 +1593,7 @@ export function validateKinetaProject(input: unknown): ValidationResult {
           validateMaterial(layer.material, `${lPath}.material`, issues);
         }
 
-        if (layer.kind === 'particles') {
+        if (resolvedKind === 'particles') {
           if (!VALID_PARTICLE_PRESETS.has(String(layer.preset))) {
             issues.push({
               path: `${lPath}.preset`,
@@ -1496,7 +1636,7 @@ export function validateKinetaProject(input: unknown): ValidationResult {
           }
         }
 
-        if (layer.kind === 'volume') {
+        if (resolvedKind === 'volume') {
           if (!VALID_VOLUME_PRESETS.has(String(layer.preset))) {
             issues.push({
               path: `${lPath}.preset`,
@@ -1519,6 +1659,60 @@ export function validateKinetaProject(input: unknown): ValidationResult {
               severity: 'error',
               message: 'Volume layer requires an integer seed.',
               suggestion: 'Set "seed": 101.',
+            });
+          }
+        }
+
+        if (resolvedKind === 'characterRig') {
+          if (layer.style !== undefined && !VALID_CHARACTER_STYLES.has(String(layer.style))) {
+            issues.push({
+              path: `${lPath}.style`,
+              severity: 'error',
+              message: `Unsupported characterRig style "${String(layer.style)}".`,
+              suggestion: 'Use "2.7d-toon", "3d-stylized", or "stickman-3d".',
+            });
+          }
+          if (layer.expression !== undefined && !VALID_CHARACTER_EXPRESSIONS.has(String(layer.expression))) {
+            issues.push({
+              path: `${lPath}.expression`,
+              severity: 'error',
+              message: `Unsupported characterRig expression "${String(layer.expression)}".`,
+              suggestion: `Use one of: ${Array.from(VALID_CHARACTER_EXPRESSIONS).join(', ')}.`,
+            });
+          }
+          if (layer.pose !== undefined && !VALID_CHARACTER_POSES.has(String(layer.pose))) {
+            issues.push({
+              path: `${lPath}.pose`,
+              severity: 'error',
+              message: `Unsupported characterRig pose "${String(layer.pose)}".`,
+              suggestion: `Use one of: ${Array.from(VALID_CHARACTER_POSES).join(', ')}.`,
+            });
+          }
+        }
+
+        if (resolvedKind === 'video') {
+          if (typeof layer.src !== 'string' || !layer.src.trim()) {
+            issues.push({
+              path: `${lPath}.src`,
+              severity: 'error',
+              message: 'Video layer requires a non-empty "src" media file path.',
+              suggestion: 'Set "src": "assets/video/clip.mp4".',
+            });
+          }
+          if (layer.trimStart !== undefined && (!isFiniteNum(layer.trimStart) || layer.trimStart < 0)) {
+            issues.push({
+              path: `${lPath}.trimStart`,
+              severity: 'error',
+              message: 'video.trimStart must be >= 0.',
+              suggestion: 'Set "trimStart": 0.',
+            });
+          }
+          if (layer.playbackRate !== undefined && (!isFiniteNum(layer.playbackRate) || layer.playbackRate <= 0)) {
+            issues.push({
+              path: `${lPath}.playbackRate`,
+              severity: 'error',
+              message: 'video.playbackRate must be > 0.',
+              suggestion: 'Set "playbackRate": 1.0.',
             });
           }
         }
