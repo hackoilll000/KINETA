@@ -115,6 +115,10 @@ See [`AGENTS.md`](AGENTS.md), [`SKILL.md`](SKILL.md), and [`ARCHITECTURE.md`](AR
 
 ## Credits
 
+<p align="left">
+  <img src="public/assets/aistudio/IMG_20260920_231703_8a7f52f4.png" alt="AYUSH MONDAL" width="96" />
+</p>
+
 - **Creator & Maintainer:** AYUSH MONDAL
 - **YouTube Channel:** [TRB FIREOPS](https://youtube.com/@trbfireops)
 - **License:** Apache-2.0

@@ -170,20 +170,29 @@ export function InspectorPane({
         <div className="border-t border-[#F5F5F0]/[0.08]" />
 
         {/* Credits */}
-        <div className="space-y-1.5">
+        <div className="space-y-2">
           <h2 className="text-xs font-medium text-[#F5F5F0]">Credits</h2>
-          <p className="text-xs text-[#F5F5F0]">AYUSH MONDAL</p>
-          <p className="text-[11px] text-[#8E929B]">
-            YouTube ·{' '}
-            <a
-              href="https://youtube.com/@trbfireops"
-              target="_blank"
-              rel="noopener noreferrer"
-              className="text-[#E2E4E9] hover:underline"
-            >
-              TRB FIREOPS
-            </a>
-          </p>
+          <div className="flex items-center gap-3 p-2.5 rounded-lg bg-[#121214] border border-[#F5F5F0]/[0.08]">
+            <img
+              src="/assets/aistudio/IMG_20260920_231703_8a7f52f4.png"
+              alt="AYUSH MONDAL"
+              className="w-10 h-10 rounded-full object-cover object-top border border-[#F5F5F0]/[0.16] shrink-0"
+            />
+            <div className="min-w-0">
+              <p className="text-xs font-medium text-[#F5F5F0] truncate">AYUSH MONDAL</p>
+              <p className="text-[11px] text-[#8E929B] truncate">
+                Creator ·{' '}
+                <a
+                  href="https://youtube.com/@trbfireops"
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="text-[#E2E4E9] hover:underline"
+                >
+                  TRB FIREOPS
+                </a>
+              </p>
+            </div>
+          </div>
         </div>
       </div>
     </aside>

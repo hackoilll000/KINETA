@@ -227,18 +227,25 @@ export function ExportModal({
             </div>
           </div>
 
-          <div className="pt-2 border-t border-[#F5F5F0]/[0.08] flex items-center justify-between text-[11px] text-[#8E929B]">
+          <div className="pt-2 border-t border-[#F5F5F0]/[0.08] flex items-center justify-between gap-3 text-[11px] text-[#8E929B]">
             <span>Credits</span>
-            <span className="text-[#F5F5F0]">
-              AYUSH MONDAL · YouTube:{' '}
-              <a
-                href="https://youtube.com/@trbfireops"
-                target="_blank"
-                rel="noopener noreferrer"
-                className="text-[#E2E4E9] hover:underline"
-              >
-                TRB FIREOPS
-              </a>
+            <span className="inline-flex items-center gap-2 text-[#F5F5F0]">
+              <img
+                src="/assets/aistudio/IMG_20260920_231703_8a7f52f4.png"
+                alt="AYUSH MONDAL"
+                className="w-6 h-6 rounded-full object-cover object-top border border-[#F5F5F0]/[0.16] shrink-0"
+              />
+              <span>
+                AYUSH MONDAL · YouTube:{' '}
+                <a
+                  href="https://youtube.com/@trbfireops"
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="text-[#E2E4E9] hover:underline"
+                >
+                  TRB FIREOPS
+                </a>
+              </span>
             </span>
           </div>
         </div>
