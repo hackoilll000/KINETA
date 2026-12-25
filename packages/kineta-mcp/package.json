@@ -1,6 +1,8 @@
 {
   "name": "@kineta/mcp",
   "version": "0.1.0",
+  "author": "AYUSH MONDAL (YouTube: TRB FIREOPS)",
+  "license": "Apache-2.0",
   "description": "Native Model Context Protocol (MCP) server for KINETA over stdio and HTTP.",
   "type": "module",
   "main": "./src/index.ts",

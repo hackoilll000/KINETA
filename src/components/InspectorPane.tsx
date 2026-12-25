@@ -166,6 +166,15 @@ export function InspectorPane({
             })}
           </div>
         </div>
+
+        <div className="border-t border-[#F5F5F0]/[0.08]" />
+
+        {/* Credits */}
+        <div className="space-y-1.5">
+          <h2 className="text-xs font-medium text-[#F5F5F0]">Credits</h2>
+          <p className="text-xs text-[#F5F5F0]">AYUSH MONDAL</p>
+          <p className="text-[11px] text-[#8E929B]">YouTube · TRB FIREOPS</p>
+        </div>
       </div>
     </aside>
   );

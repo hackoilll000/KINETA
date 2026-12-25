@@ -1,6 +1,6 @@
 {
   "name": "KINETA",
-  "description": "Deterministic, AI-native unified 2D, 2.5D, 2.7D, and 3D motion graphics engine and studio.",
+  "description": "Deterministic, offline-first 2D/2.5D/2.7D/3D motion graphics & video engine built for AI agents and creators. Rust + WebGPU + JSON Scene DSL + native MCP server. Zero cloud lock-in.",
   "requestFramePermissions": [],
   "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
 }

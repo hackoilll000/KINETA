@@ -226,6 +226,11 @@ export function ExportModal({
               </button>
             </div>
           </div>
+
+          <div className="pt-2 border-t border-[#F5F5F0]/[0.08] flex items-center justify-between text-[11px] text-[#8E929B]">
+            <span>Credits</span>
+            <span className="text-[#F5F5F0]">AYUSH MONDAL · YouTube: TRB FIREOPS</span>
+          </div>
         </div>
       </div>
     </div>

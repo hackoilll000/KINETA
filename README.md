@@ -108,3 +108,12 @@ bash scripts/render-readme-demos.sh
 ```
 
 See [`AGENTS.md`](AGENTS.md), [`SKILL.md`](SKILL.md), and [`ARCHITECTURE.md`](ARCHITECTURE.md).
+
+---
+
+## Credits
+
+- **Creator & Maintainer:** AYUSH MONDAL
+- **YouTube Channel:** TRB FIREOPS
+- **License:** Apache-2.0
+

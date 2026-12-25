@@ -3,6 +3,7 @@ name = "kineta-core"
 version = "0.1.0"
 edition = "2021"
 license = "Apache-2.0"
+authors = ["AYUSH MONDAL (YouTube: TRB FIREOPS)"]
 description = "Cross-platform deterministic CLI, Blake3 delta render cache, and streaming FFmpeg muxer for KINETA."
 
 [[bin]]

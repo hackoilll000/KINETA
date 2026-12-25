@@ -389,6 +389,11 @@ export default function App() {
         </div>
       </div>
 
+      <footer className="h-7 px-4 border-t border-[#F5F5F0]/[0.08] bg-[#121214] flex items-center justify-between text-[11px] text-[#8E929B] shrink-0">
+        <span>KINETA · Apache-2.0</span>
+        <span className="truncate">Credits · AYUSH MONDAL · YouTube: TRB FIREOPS</span>
+      </footer>
+
       <ExportModal
         open={exportOpen}
         onClose={() => setExportOpen(false)}

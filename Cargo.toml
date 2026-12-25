@@ -8,7 +8,7 @@ members = [
 version = "0.1.0"
 edition = "2021"
 license = "Apache-2.0"
-authors = ["KINETA Contributors"]
+authors = ["AYUSH MONDAL (YouTube: TRB FIREOPS)"]
 repository = "https://github.com/kineta-engine/kineta"
 
 [profile.release]

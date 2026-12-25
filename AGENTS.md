@@ -23,3 +23,8 @@ This document defines the exact rules for AI agents authoring or repairing `*.ki
 - `2`: Schema validation error
 - `3`: Missing external dependency (`ffmpeg`)
 - `4`: Runtime or render error
+
+## Credits
+
+Created by **AYUSH MONDAL** · YouTube: **TRB FIREOPS**
+

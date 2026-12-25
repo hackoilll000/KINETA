@@ -10,3 +10,8 @@ Thank you for contributing to KINETA!
    - TypeScript: `npm run lint` and `npm run build`
    - Rust: `cargo clippy --all-targets -- -D warnings` and `cargo test`
    - Python: Python 3.10+ stdlib only in `plugins/kineta-bridge`
+
+## Credits
+
+Created and maintained by **AYUSH MONDAL** · YouTube: **TRB FIREOPS**
+
