@@ -177,20 +177,6 @@ export function ViewportPane({
             <Activity className="w-3.5 h-3.5" aria-hidden="true" />
           </button>
 
-          <button
-            type="button"
-            onClick={onToggleHud}
-            title="Toggle Performance HUD"
-            aria-pressed={hudOpen}
-            className={`p-1.5 rounded-md border transition-colors cursor-pointer ${
-              hudOpen
-                ? 'bg-[#E2E4E9] text-[#121214] border-transparent'
-                : 'bg-[#121214] text-[#8E929B] border-[#F5F5F0]/[0.08] hover:text-[#F5F5F0]'
-            }`}
-          >
-            <Activity className="w-3.5 h-3.5" aria-hidden="true" />
-          </button>
-
           {hasCustomOrbit && (
             <button
               type="button"

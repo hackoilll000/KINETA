@@ -12,8 +12,3 @@ export * from './exporter';
 export * from './workerPool';
 export * from './axmExporter';
 export * from './benchmark';
-
-export * from './workerPool';
-export * from './axmExporter';
-export * from './benchmark';
-

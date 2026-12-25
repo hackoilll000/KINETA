@@ -109,27 +109,6 @@ export function ExportModal({
     }
   };
 
-  const handleExportAxm = () => {
-    const source = exportProjectToAxm(project);
-    const blob = new Blob([source], { type: 'text/plain;charset=utf-8' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = `${slug}.axm`;
-    a.click();
-    setTimeout(() => URL.revokeObjectURL(url), 4000);
-  };
-
-  const handleCopyAxm = async () => {
-    try {
-      await navigator.clipboard.writeText(axmCommand);
-      setCopiedAxm(true);
-      setTimeout(() => setCopiedAxm(false), 1600);
-    } catch {
-      // Clipboard unavailable
-    }
-  };
-
   return (
     <div
       role="dialog"

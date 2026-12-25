@@ -2,7 +2,6 @@ import { getTotalFrameCount, type KinetaProject } from '@kineta/schema';
 import { KinetaRenderer } from './renderer';
 import type { RenderBackend } from './wgslShaders';
 import { KinetaWorkerPool } from './workerPool';
-import { KinetaWorkerPool } from './workerPool';
 
 export interface ExportProgress {
   currentFrame: number;
