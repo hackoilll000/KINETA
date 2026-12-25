@@ -441,9 +441,17 @@ async fn run(cli: Cli) -> Result<ExitCode> {
                 };
                 if let Some(path) = resolved {
                     mux_tracks.push(AudioMuxTrack {
+                        id: trk.id.clone(),
                         path,
                         start_sec: trk.start_sec.max(0.0),
                         volume: trk.volume.unwrap_or(1.0),
+                        fade_in_sec: trk.fade_in_sec,
+                        fade_out_sec: trk.fade_out_sec,
+                        trim_start_sec: trk.trim_start_sec,
+                        trim_end_sec: trk.trim_end_sec,
+                        duck_under_track_id: trk.duck_under_track_id.clone(),
+                        duck_db: trk.duck_db,
+                        reverb: trk.reverb,
                     });
                 } else {
                     eprintln!("WARN: skipping missing audio track '{}' ({})", trk.id, src);
@@ -454,6 +462,7 @@ async fn run(cli: Cli) -> Result<ExitCode> {
                 project.canvas.width,
                 project.canvas.height,
                 project.canvas.fps,
+                project.canvas.duration_seconds,
                 &output,
                 ffmpeg_preset,
                 &mux_tracks,

@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import cinemaV1Json from '@/examples/cinema-v1-showcase.kineta.json';
 import forestShowcaseJson from '@/examples/forest-3d-rig-showcase.kineta.json';
 import physics27dJson from '@/examples/physics-27d-showcase.kineta.json';
 import showcaseJson from '@/examples/showcase.kineta.json';
@@ -19,6 +20,9 @@ import { ViewportPane } from './components/ViewportPane';
 type MobileTab = 'timeline' | 'json' | 'inspector';
 
 function buildPreset(key: PresetKey): KinetaProject {
+  if (key === 'cinema') {
+    return structuredClone(cinemaV1Json) as unknown as KinetaProject;
+  }
   if (key === 'forest') {
     return structuredClone(forestShowcaseJson) as unknown as KinetaProject;
   }

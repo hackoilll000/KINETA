@@ -1,12 +1,24 @@
-import type { EvaluatedCamera, EvaluatedLayer, FogConfig, Layer3D, LightRig, Vec3 } from '@kineta/schema';
+import { evaluateVoronoiFracture } from '@kineta/physics';
+import type {
+  EvaluatedCamera,
+  EvaluatedLayer,
+  FogConfig,
+  Layer3D,
+  LightRig,
+  ProceduralTextureType,
+  ShadingModel,
+  Vec3,
+} from '@kineta/schema';
 import {
   getLayerMesh,
   mat4FromTRS,
   mat4LookAt,
   mat4Multiply,
   mat4Perspective,
+  type MeshGeometry,
   vec3Normalize,
 } from './math3d';
+import { applyLinearBlendSkinning } from './skeleton';
 import { parseHexColorRgb } from './webgl2Pipeline';
 import { KINETA_WGSL_PBR_SHADER } from './wgslShaders';
 
@@ -64,9 +76,48 @@ const GPU_TEXTURE_USAGE = {
   RENDER_ATTACHMENT: 0x0010,
 };
 
-function layerMeshCacheKey(layer: Layer3D): string {
+function shadingModelToId(model?: ShadingModel): number {
+  switch (model) {
+    case 'cel':
+      return 1;
+    case 'unlit':
+      return 2;
+    case 'glass':
+      return 3;
+    case 'water':
+      return 4;
+    default:
+      return 0;
+  }
+}
+
+function procTextureToId(type?: ProceduralTextureType): number {
+  switch (type) {
+    case 'perlin':
+      return 1;
+    case 'worley':
+      return 2;
+    case 'wood':
+      return 3;
+    case 'marble':
+      return 4;
+    case 'brick':
+      return 5;
+    case 'waterRipple':
+      return 6;
+    case 'grid':
+      return 7;
+    default:
+      return 0;
+  }
+}
+
+function layerMeshCacheKey(layer: Layer3D, frameIndex: number): string {
   const radius = layer.radius ?? 120;
   const segs = layer.radialSegments ?? layer.segments ?? 24;
+  if (layer.meshType === 'cloth') return `cloth:${layer.id}:${frameIndex}`;
+  if (layer.meshType === 'instanced') return `inst:${layer.id}:${frameIndex}`;
+  if (layer.skinWeights && layer.skinWeights.length > 0) return `skinned:${layer.id}:${frameIndex}`;
   switch (layer.meshType) {
     case 'cylinder':
       return `cyl:${layer.radiusTop ?? radius}:${layer.radiusBottom ?? radius}:${layer.height ?? radius * 2}:${segs}`;
@@ -80,25 +131,34 @@ function layerMeshCacheKey(layer: Layer3D): string {
     }
     case 'customMesh':
       return `custom:${layer.id}:${layer.vertices?.length ?? 0}:${layer.indices?.length ?? 0}:${layer.vertexColors?.length ?? 0}`;
+    case 'gltf':
+      return `gltf:${layer.id}:${layer.gltfUrl ?? 'inline'}`;
     default:
       return `${layer.meshType}:${Math.round(radius)}:${segs}`;
   }
 }
 
+function destroyCachedBuffers(buf: CachedGpuMeshBuffers): void {
+  buf.posBuf.destroy();
+  buf.normBuf.destroy();
+  buf.colorBuf.destroy();
+  buf.idxBuf.destroy();
+}
+
 /**
- * Tier-1 WebGPU + WGSL 3D mesh pipeline.
- * Lazily acquires GPUAdapter/GPUDevice via navigator.gpu, caches static geometry buffers,
- * and falls back cleanly to WebGL2 / CPU if unavailable.
+ * Tier-1 WebGPU + WGSL 3D mesh pipeline (PBR + NPR Cel + Outlines + Procedural 3D Textures).
  */
 export class WebGPUMeshPipeline {
   private canvas: HTMLCanvasElement;
   private context: GpuCanvasContext | null = null;
   private device: GpuLikeDevice | null = null;
   private pipeline: unknown = null;
+  private outlinePipeline: unknown = null;
   private uniformBuffer: GpuLikeBuffer | null = null;
   private depthTexture: GpuLikeTexture | null = null;
   private depthSize: [number, number] = [0, 0];
   private meshBufferCache = new Map<string, CachedGpuMeshBuffers>();
+  private dynamicLayerBuffers = new Map<string, { key: string; buffers: CachedGpuMeshBuffers }>();
   private format = 'bgra8unorm';
   private initStarted = false;
   private ready = false;
@@ -142,55 +202,60 @@ export class WebGPUMeshPipeline {
       });
 
       const shaderModule = device.createShaderModule({ code: KINETA_WGSL_PBR_SHADER });
+      const vertexBuffers = [
+        {
+          arrayStride: 12,
+          attributes: [{ shaderLocation: 0, offset: 0, format: 'float32x3' }],
+        },
+        {
+          arrayStride: 12,
+          attributes: [{ shaderLocation: 1, offset: 0, format: 'float32x3' }],
+        },
+        {
+          arrayStride: 12,
+          attributes: [{ shaderLocation: 2, offset: 0, format: 'float32x3' }],
+        },
+      ];
+      const targets = [
+        {
+          format: this.format,
+          blend: {
+            color: { srcFactor: 'src-alpha', dstFactor: 'one-minus-src-alpha', operation: 'add' },
+            alpha: { srcFactor: 'one', dstFactor: 'one-minus-src-alpha', operation: 'add' },
+          },
+        },
+      ];
+      const depthStencil = {
+        depthWriteEnabled: true,
+        depthCompare: 'less',
+        format: 'depth24plus',
+      };
+
       const pipeline = device.createRenderPipeline({
         layout: 'auto',
-        vertex: {
-          module: shaderModule,
-          entryPoint: 'vs_main',
-          buffers: [
-            {
-              arrayStride: 12,
-              attributes: [{ shaderLocation: 0, offset: 0, format: 'float32x3' }],
-            },
-            {
-              arrayStride: 12,
-              attributes: [{ shaderLocation: 1, offset: 0, format: 'float32x3' }],
-            },
-            {
-              arrayStride: 12,
-              attributes: [{ shaderLocation: 2, offset: 0, format: 'float32x3' }],
-            },
-          ],
-        },
-        fragment: {
-          module: shaderModule,
-          entryPoint: 'fs_main',
-          targets: [
-            {
-              format: this.format,
-              blend: {
-                color: { srcFactor: 'src-alpha', dstFactor: 'one-minus-src-alpha', operation: 'add' },
-                alpha: { srcFactor: 'one', dstFactor: 'one-minus-src-alpha', operation: 'add' },
-              },
-            },
-          ],
-        },
+        vertex: { module: shaderModule, entryPoint: 'vs_main', buffers: vertexBuffers },
+        fragment: { module: shaderModule, entryPoint: 'fs_main', targets },
         primitive: { topology: 'triangle-list', cullMode: 'none' },
-        depthStencil: {
-          depthWriteEnabled: true,
-          depthCompare: 'less',
-          format: 'depth24plus',
-        },
+        depthStencil,
+      });
+
+      const outlinePipeline = device.createRenderPipeline({
+        layout: 'auto',
+        vertex: { module: shaderModule, entryPoint: 'vs_outline', buffers: vertexBuffers },
+        fragment: { module: shaderModule, entryPoint: 'fs_outline', targets },
+        primitive: { topology: 'triangle-list', cullMode: 'front' },
+        depthStencil,
       });
 
       const uniformBuffer = device.createBuffer({
-        size: 288,
+        size: 368,
         usage: GPU_BUFFER_USAGE.UNIFORM | GPU_BUFFER_USAGE.COPY_DST,
       });
 
       this.device = device;
       this.context = ctx;
       this.pipeline = pipeline;
+      this.outlinePipeline = outlinePipeline;
       this.uniformBuffer = uniformBuffer;
       this.ready = true;
     } catch {
@@ -198,16 +263,7 @@ export class WebGPUMeshPipeline {
     }
   }
 
-  private getOrCreateMeshBuffers(
-    device: GpuLikeDevice,
-    layer: Layer3D
-  ): CachedGpuMeshBuffers {
-    const key = layerMeshCacheKey(layer);
-    const existing = this.meshBufferCache.get(key);
-    if (existing) return existing;
-
-    const mesh = getLayerMesh(layer);
-
+  private uploadMeshBuffers(device: GpuLikeDevice, mesh: MeshGeometry): CachedGpuMeshBuffers {
     const posBuf = device.createBuffer({
       size: Math.max(16, Math.ceil(mesh.positions.byteLength / 4) * 4),
       usage: GPU_BUFFER_USAGE.VERTEX | GPU_BUFFER_USAGE.COPY_DST,
@@ -238,7 +294,7 @@ export class WebGPUMeshPipeline {
     });
     device.queue.writeBuffer(idxBuf, 0, mesh.indices);
 
-    const cached: CachedGpuMeshBuffers = {
+    return {
       posBuf,
       normBuf,
       colorBuf,
@@ -246,6 +302,42 @@ export class WebGPUMeshPipeline {
       indexCount: mesh.indices.length,
       hasVertexColors,
     };
+  }
+
+  private getOrCreateMeshBuffers(
+    device: GpuLikeDevice,
+    evLayer: EvaluatedLayer,
+    frameIndex: number,
+    fps: number
+  ): CachedGpuMeshBuffers {
+    const layer = evLayer.layer as Layer3D;
+    const isDynamic =
+      layer.meshType === 'cloth' ||
+      layer.meshType === 'instanced' ||
+      Boolean(layer.skinWeights && layer.skinWeights.length > 0);
+    const key = layerMeshCacheKey(layer, frameIndex);
+
+    if (isDynamic) {
+      const prev = this.dynamicLayerBuffers.get(layer.id);
+      if (prev && prev.key === key) return prev.buffers;
+      if (prev) destroyCachedBuffers(prev.buffers);
+
+      const baseMesh = getLayerMesh(layer, frameIndex, fps);
+      const skinnedPos =
+        layer.skinWeights && evLayer.evaluatedBones
+          ? applyLinearBlendSkinning(baseMesh.positions, layer.skinWeights, evLayer.evaluatedBones)
+          : baseMesh.positions;
+      const mesh: MeshGeometry = { ...baseMesh, positions: skinnedPos };
+      const buffers = this.uploadMeshBuffers(device, mesh);
+      this.dynamicLayerBuffers.set(layer.id, { key, buffers });
+      return buffers;
+    }
+
+    const existing = this.meshBufferCache.get(key);
+    if (existing) return existing;
+
+    const mesh = getLayerMesh(layer, frameIndex, fps);
+    const cached = this.uploadMeshBuffers(device, mesh);
     this.meshBufferCache.set(key, cached);
     return cached;
   }
@@ -256,7 +348,9 @@ export class WebGPUMeshPipeline {
     camera: EvaluatedCamera,
     lights: LightRig[],
     evLayer: EvaluatedLayer,
-    fog?: FogConfig
+    fog?: FogConfig,
+    frameIndex = 0,
+    fps = 30
   ): HTMLCanvasElement | null {
     if (!this.isAvailable() || !this.device || !this.context || !this.uniformBuffer) {
       return null;
@@ -288,26 +382,77 @@ export class WebGPUMeshPipeline {
     const proj = mat4Perspective(camera.fov, aspect, camera.near, camera.far);
     const view = mat4LookAt(camera.position, camera.target);
     const viewProj = mat4Multiply(proj, view);
-    const model =
+    const baseModel =
       evLayer.worldMatrix.length === 16
         ? new Float32Array(evLayer.worldMatrix)
         : mat4FromTRS(evLayer.position, evLayer.rotation, evLayer.scale);
 
-    const meshBuffers = this.getOrCreateMeshBuffers(device, evLayer.layer);
+    const layer = evLayer.layer;
+    // If shattered fracture, draw shards cleanly via merged shard mesh or fallback to base mesh before triggerTimeSec
+    let meshBuffers: CachedGpuMeshBuffers;
+    if (layer.fracture && evLayer.localTimeSec >= layer.fracture.triggerTimeSec) {
+      const frac = evaluateVoronoiFracture(
+        layer.fracture,
+        layer.radius ?? 90,
+        evLayer.localTimeSec,
+        -620,
+        layer.groundY ?? -140
+      );
+      const posList: number[] = [];
+      const normList: number[] = [];
+      const idxList: number[] = [];
+      for (const sh of frac.shards) {
+        const sm = mat4FromTRS(sh.offset, sh.rotationDeg, [1, 1, 1]);
+        const vBase = posList.length / 3;
+        for (let v = 0; v < sh.vertices.length; v += 3) {
+          const p = [sh.vertices[v], sh.vertices[v + 1], sh.vertices[v + 2]];
+          posList.push(
+            sm[0] * p[0] + sm[4] * p[1] + sm[8] * p[2] + sm[12],
+            sm[1] * p[0] + sm[5] * p[1] + sm[9] * p[2] + sm[13],
+            sm[2] * p[0] + sm[6] * p[1] + sm[10] * p[2] + sm[14]
+          );
+          normList.push(0, 1, 0);
+        }
+        for (let idx = 0; idx < sh.indices.length; idx++) {
+          idxList.push(vBase + sh.indices[idx]);
+        }
+      }
+      const prev = this.dynamicLayerBuffers.get(`frac:${layer.id}`);
+      if (prev) destroyCachedBuffers(prev.buffers);
+      meshBuffers = this.uploadMeshBuffers(device, {
+        positions: new Float32Array(posList),
+        normals: new Float32Array(normList),
+        indices: new Uint32Array(idxList),
+        wireEdges: new Uint32Array(0),
+      });
+      this.dynamicLayerBuffers.set(`frac:${layer.id}`, {
+        key: `frac:${frameIndex}`,
+        buffers: meshBuffers,
+      });
+    } else {
+      meshBuffers = this.getOrCreateMeshBuffers(device, evLayer, frameIndex, fps);
+    }
 
-    const key = lights.find((l) => l.type === 'directional') ?? lights[0];
+    const key = lights.find((l) => l.type === 'directional' || l.type === 'spot') ?? lights[0];
     const rim = lights.find((l) => l.type === 'point');
-    const keyDir = vec3Normalize((key?.position as Vec3 | undefined) ?? [400, 500, 600]);
+    const keyDir = vec3Normalize(
+      (key?.position as Vec3 | undefined) ?? (key?.direction as Vec3 | undefined) ?? [400, 500, 600]
+    );
     const rimPos = (rim?.position as Vec3 | undefined) ?? [-420, -240, -320];
     const keyRgb = parseHexColorRgb(key?.color ?? '#F5F5F0');
     const rimRgb = parseHexColorRgb(rim?.color ?? '#B8C2D4');
-    const mat = evLayer.layer.material;
-    const baseRgb = parseHexColorRgb(mat.color);
+    const mat = layer.material;
+    const baseRgb = parseHexColorRgb(evLayer.colorOverride ?? mat.color);
     const fogRgb = parseHexColorRgb(fog?.color ?? '#121214');
+    const sssRgb = parseHexColorRgb(mat.subsurfaceColor ?? mat.color);
+    const proc = mat.proceduralTexture;
+    const procColorA = parseHexColorRgb(proc?.colorA ?? mat.color);
+    const procColorB = parseHexColorRgb(proc?.colorB ?? '#FFFFFF');
+    const outlineRgb = parseHexColorRgb(mat.outlineColor ?? '#0B0C10');
 
-    const uniforms = new Float32Array(72);
+    const uniforms = new Float32Array(92);
     uniforms.set(viewProj, 0);
-    uniforms.set(model, 16);
+    uniforms.set(baseModel, 16);
     uniforms.set([camera.position[0], camera.position[1], camera.position[2], 1], 32);
     uniforms.set([keyDir[0], keyDir[1], keyDir[2], 0], 36);
     uniforms.set([keyRgb[0], keyRgb[1], keyRgb[2], key?.intensity ?? 1.2], 40);
@@ -329,10 +474,27 @@ export class WebGPUMeshPipeline {
         fog?.near ?? 400,
         fog?.far ?? 2000,
         meshBuffers.hasVertexColors ? 1 : 0,
-        0,
+        frameIndex / Math.max(1, fps),
       ],
       64
     );
+    uniforms.set(
+      [
+        shadingModelToId(mat.shadingModel),
+        mat.celBands ?? 4,
+        mat.rimPower ?? 3,
+        mat.rimIntensity ?? 0.25,
+      ],
+      68
+    );
+    uniforms.set([sssRgb[0], sssRgb[1], sssRgb[2], mat.subsurfaceIntensity ?? 0], 72);
+    uniforms.set([procColorA[0], procColorA[1], procColorA[2], procTextureToId(proc?.type)], 76);
+    uniforms.set([procColorB[0], procColorB[1], procColorB[2], proc?.scale ?? 0.02], 80);
+    uniforms.set(
+      [proc?.seed ?? 1, proc?.bumpStrength ?? 0, proc?.speed ?? 0, mat.outlineWidth ?? 0],
+      84
+    );
+    uniforms.set([outlineRgb[0], outlineRgb[1], outlineRgb[2], mat.ior ?? 1.45], 88);
     device.queue.writeBuffer(this.uniformBuffer, 0, uniforms);
 
     const layout = (this.pipeline as { getBindGroupLayout(i: number): unknown }).getBindGroupLayout(0);
@@ -359,12 +521,29 @@ export class WebGPUMeshPipeline {
       },
     });
 
+    if ((mat.outlineWidth ?? 0) > 0.01 && this.outlinePipeline) {
+      const outLayout = (
+        this.outlinePipeline as { getBindGroupLayout(i: number): unknown }
+      ).getBindGroupLayout(0);
+      const outBindGroup = device.createBindGroup({
+        layout: outLayout,
+        entries: [{ binding: 0, resource: { buffer: this.uniformBuffer } }],
+      });
+      pass.setPipeline(this.outlinePipeline);
+      pass.setBindGroup(0, outBindGroup);
+      pass.setVertexBuffer(0, meshBuffers.posBuf);
+      pass.setVertexBuffer(1, meshBuffers.normBuf);
+      pass.setVertexBuffer(2, meshBuffers.colorBuf);
+      pass.setIndexBuffer(meshBuffers.idxBuf, 'uint32');
+      pass.drawIndexed(meshBuffers.indexCount);
+    }
+
     pass.setPipeline(this.pipeline);
     pass.setBindGroup(0, bindGroup);
     pass.setVertexBuffer(0, meshBuffers.posBuf);
     pass.setVertexBuffer(1, meshBuffers.normBuf);
     pass.setVertexBuffer(2, meshBuffers.colorBuf);
-    pass.setIndexBuffer(meshBuffers.idxBuf, 'uint16');
+    pass.setIndexBuffer(meshBuffers.idxBuf, 'uint32');
     pass.drawIndexed(meshBuffers.indexCount);
     pass.end();
 
@@ -375,12 +554,13 @@ export class WebGPUMeshPipeline {
 
   public dispose(): void {
     for (const cached of this.meshBufferCache.values()) {
-      cached.posBuf.destroy();
-      cached.normBuf.destroy();
-      cached.colorBuf.destroy();
-      cached.idxBuf.destroy();
+      destroyCachedBuffers(cached);
+    }
+    for (const entry of this.dynamicLayerBuffers.values()) {
+      destroyCachedBuffers(entry.buffers);
     }
     this.meshBufferCache.clear();
+    this.dynamicLayerBuffers.clear();
     this.depthTexture?.destroy();
     this.uniformBuffer?.destroy();
     this.device?.destroy();
@@ -390,4 +570,3 @@ export class WebGPUMeshPipeline {
     this.ready = false;
   }
 }
-

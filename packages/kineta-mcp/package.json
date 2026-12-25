@@ -15,6 +15,7 @@
     "build": "tsc -b"
   },
   "dependencies": {
+    "@kineta/physics": "*",
     "@kineta/render": "*",
     "@kineta/schema": "*"
   }

@@ -9,12 +9,125 @@ import {
   getTotalFrameCount,
   validateKinetaProject,
   type KinetaProject,
+  type RenderPassMode,
 } from '@kineta/schema';
 import { drawBitmapText, type Rgba } from './bitmapFont';
 import { renderHeadlessPreviewRgba } from './headlessRenderer';
 import { encodeRgbaToPng } from './png';
 
 const execFileAsync = promisify(execFile);
+
+export interface JsonPatchOp {
+  op: 'add' | 'replace' | 'remove';
+  path: string;
+  value?: unknown;
+}
+
+function unescapeJsonPointerSegment(seg: string): string {
+  return seg.replace(/~1/g, '/').replace(/~0/g, '~');
+}
+
+export function applyJsonPatchOps(doc: unknown, ops: JsonPatchOp[]): unknown {
+  let root: unknown = structuredClone(doc);
+  for (let i = 0; i < ops.length; i++) {
+    const op = ops[i];
+    if (!op || typeof op.path !== 'string') {
+      throw new Error(`Invalid JSON patch operation at index ${i}: missing path.`);
+    }
+    if (op.path === '') {
+      if (op.op === 'remove') {
+        throw new Error(`Cannot remove root document at index ${i}.`);
+      }
+      root = structuredClone(op.value);
+      continue;
+    }
+    if (!op.path.startsWith('/')) {
+      throw new Error(`Invalid JSON pointer '${op.path}' at index ${i}: must start with '/'.`);
+    }
+    const rawSegs = op.path.slice(1).split('/').map(unescapeJsonPointerSegment);
+    let curr: unknown = root;
+    for (let s = 0; s < rawSegs.length - 1; s++) {
+      const seg = rawSegs[s];
+      if (Array.isArray(curr)) {
+        const idx = Number(seg);
+        if (!Number.isInteger(idx) || idx < 0 || idx >= curr.length) {
+          throw new Error(`Array index out of range '${seg}' in path '${op.path}'.`);
+        }
+        curr = curr[idx];
+      } else if (curr && typeof curr === 'object') {
+        const rec = curr as Record<string, unknown>;
+        if (!(seg in rec)) {
+          throw new Error(`Missing key '${seg}' in path '${op.path}'.`);
+        }
+        curr = rec[seg];
+      } else {
+        throw new Error(`Cannot traverse non-container at '${seg}' in path '${op.path}'.`);
+      }
+    }
+
+    const leaf = rawSegs[rawSegs.length - 1];
+    if (Array.isArray(curr)) {
+      if (op.op === 'add') {
+        const cloned = structuredClone(op.value);
+        if (leaf === '-') {
+          curr.push(cloned);
+        } else {
+          const idx = Number(leaf);
+          if (!Number.isInteger(idx) || idx < 0 || idx > curr.length) {
+            throw new Error(`Invalid array add index '${leaf}' in path '${op.path}'.`);
+          }
+          curr.splice(idx, 0, cloned);
+        }
+      } else if (op.op === 'replace') {
+        const idx = Number(leaf);
+        if (!Number.isInteger(idx) || idx < 0 || idx >= curr.length) {
+          throw new Error(`Invalid array replace index '${leaf}' in path '${op.path}'.`);
+        }
+        curr[idx] = structuredClone(op.value);
+      } else if (op.op === 'remove') {
+        const idx = Number(leaf);
+        if (!Number.isInteger(idx) || idx < 0 || idx >= curr.length) {
+          throw new Error(`Invalid array remove index '${leaf}' in path '${op.path}'.`);
+        }
+        curr.splice(idx, 1);
+      } else {
+        throw new Error(`Unsupported JSON patch op '${String((op as { op: unknown }).op)}'.`);
+      }
+    } else if (curr && typeof curr === 'object') {
+      const rec = curr as Record<string, unknown>;
+      if (op.op === 'add' || op.op === 'replace') {
+        if (op.op === 'replace' && !(leaf in rec)) {
+          throw new Error(`Cannot replace missing key '${leaf}' in path '${op.path}'.`);
+        }
+        rec[leaf] = structuredClone(op.value);
+      } else if (op.op === 'remove') {
+        if (!(leaf in rec)) {
+          throw new Error(`Cannot remove missing key '${leaf}' in path '${op.path}'.`);
+        }
+        delete rec[leaf];
+      } else {
+        throw new Error(`Unsupported JSON patch op '${String((op as { op: unknown }).op)}'.`);
+      }
+    } else {
+      throw new Error(`Target parent in path '${op.path}' is not an object or array.`);
+    }
+  }
+  return root;
+}
+
+const VALID_RENDER_PASSES: ReadonlySet<RenderPassMode> = new Set([
+  'beauty',
+  'depth',
+  'normal',
+  'wireframe',
+  'silhouette',
+]);
+
+function normalizeRenderPass(raw: unknown): RenderPassMode {
+  return typeof raw === 'string' && VALID_RENDER_PASSES.has(raw as RenderPassMode)
+    ? (raw as RenderPassMode)
+    : 'beauty';
+}
 
 interface JsonRpcRequest {
   jsonrpc: '2.0';
@@ -38,9 +151,17 @@ function resolveProjectPath(rawPath: string, baseDir = REPO_ROOT): string {
 }
 
 interface ResolvedAudioTrack {
+  id: string;
   path: string;
   startSec: number;
   volume: number;
+  fadeInSec?: number;
+  fadeOutSec?: number;
+  trimStartSec?: number;
+  trimEndSec?: number;
+  duckUnderTrackId?: string;
+  duckDb?: number;
+  reverb?: number;
 }
 
 function resolveProjectAudioTracks(project: KinetaProject, sceneDir: string): ResolvedAudioTrack[] {
@@ -58,13 +179,69 @@ function resolveProjectAudioTracks(project: KinetaProject, sceneDir: string): Re
     const found = candidates.find((c) => fs.existsSync(c) && fs.statSync(c).isFile());
     if (found) {
       out.push({
+        id: trk.id,
         path: found,
         startSec: Math.max(0, trk.startSec ?? 0),
         volume: Math.max(0, Math.min(2, trk.volume ?? 1)),
+        fadeInSec: trk.fadeInSec,
+        fadeOutSec: trk.fadeOutSec,
+        trimStartSec: trk.trimStartSec,
+        trimEndSec: trk.trimEndSec,
+        duckUnderTrackId: trk.duckUnderTrackId,
+        duckDb: trk.duckDb,
+        reverb: trk.reverb,
       });
     }
   }
   return out;
+}
+
+function buildTrackFilterOps(trk: ResolvedAudioTrack, projectDurationSec: number): string {
+  const ops: string[] = [];
+
+  const trimStart = typeof trk.trimStartSec === 'number' ? Math.max(0, trk.trimStartSec) : undefined;
+  const trimEnd = typeof trk.trimEndSec === 'number' ? Math.max(0, trk.trimEndSec) : undefined;
+  if (trimStart !== undefined || trimEnd !== undefined) {
+    const parts: string[] = [];
+    if (trimStart !== undefined) parts.push(`start=${trimStart.toFixed(3)}`);
+    if (trimEnd !== undefined) {
+      const safeEnd = Math.max((trimStart ?? 0) + 0.01, trimEnd);
+      parts.push(`end=${safeEnd.toFixed(3)}`);
+    }
+    ops.push(`atrim=${parts.join(':')}`);
+    ops.push('asetpts=PTS-STARTPTS');
+  }
+
+  if (typeof trk.fadeInSec === 'number' && trk.fadeInSec > 0.005) {
+    ops.push(`afade=t=in:st=0:d=${Math.max(0.01, trk.fadeInSec).toFixed(3)}`);
+  }
+
+  if (typeof trk.fadeOutSec === 'number' && trk.fadeOutSec > 0.005) {
+    const d = Math.max(0.01, trk.fadeOutSec);
+    const clipLen =
+      trimStart !== undefined && trimEnd !== undefined
+        ? Math.max(d, trimEnd - trimStart)
+        : trimEnd !== undefined
+          ? Math.max(d, trimEnd)
+          : Math.max(d, projectDurationSec - Math.max(0, trk.startSec));
+    const st = Math.max(0, clipLen - d);
+    ops.push(`afade=t=out:st=${st.toFixed(3)}:d=${d.toFixed(3)}`);
+  }
+
+  if (typeof trk.reverb === 'number' && trk.reverb > 0.01) {
+    const decay = Math.max(0.05, Math.min(0.7, trk.reverb * 0.65));
+    ops.push(`aecho=0.80:0.88:60:${decay.toFixed(3)}`);
+  }
+
+  const delayMs = Math.round(Math.max(0, trk.startSec) * 1000);
+  if (delayMs > 0) {
+    ops.push(`adelay=${delayMs}|${delayMs}`);
+  }
+
+  const vol = Math.max(0, Math.min(2, trk.volume));
+  ops.push(`volume=${vol.toFixed(3)}`);
+  ops.push('aformat=sample_rates=48000:sample_fmts=fltp:channel_layouts=stereo');
+  return ops.join(',');
 }
 
 async function isBinaryOnPath(binary: string, args: string[] = ['--version']): Promise<boolean> {
@@ -131,40 +308,71 @@ async function renderVideoNodeFfmpeg(
     '+faststart'
   );
 
-  if (muxTracks.length === 1) {
-    const trk = muxTracks[0];
-    const delayMs = Math.round(Math.max(0, trk.startSec) * 1000);
-    const vol = Math.max(0, Math.min(2, trk.volume));
-    ffmpegArgs.push(
-      '-map',
-      '0:v:0',
-      '-map',
-      '1:a:0',
-      '-af',
-      `adelay=${delayMs}|${delayMs},volume=${vol.toFixed(3)}`,
-      '-c:a',
-      'aac',
-      '-ar',
-      '48000',
-      '-ac',
-      '2',
-      '-b:a',
-      '192k',
-      '-shortest'
-    );
-  } else if (muxTracks.length > 1) {
+  if (muxTracks.length > 0) {
+    const idToIdx = new Map<string, number>();
+    muxTracks.forEach((trk, idx) => idToIdx.set(trk.id, idx));
+    const scConsumers: number[][] = muxTracks.map(() => []);
+    muxTracks.forEach((trk, idx) => {
+      if (trk.duckUnderTrackId) {
+        const scIdx = idToIdx.get(trk.duckUnderTrackId);
+        if (scIdx !== undefined && scIdx !== idx) {
+          scConsumers[scIdx].push(idx);
+        }
+      }
+    });
+
     const filterParts: string[] = [];
-    let mixInputs = '';
-    for (let i = 0; i < muxTracks.length; i++) {
-      const trk = muxTracks[i];
-      const delayMs = Math.round(Math.max(0, trk.startSec) * 1000);
-      const vol = Math.max(0, Math.min(2, trk.volume));
-      filterParts.push(`[${i + 1}:a]adelay=${delayMs}|${delayMs},volume=${vol.toFixed(3)}[a${i}]`);
-      mixInputs += `[a${i}]`;
+    const mainLabels: string[] = new Array(muxTracks.length).fill('');
+    const scLabelsForDucker = new Map<number, string>();
+
+    for (let idx = 0; idx < muxTracks.length; idx++) {
+      const trk = muxTracks[idx];
+      const inputIdx = idx + 1;
+      const ops = buildTrackFilterOps(trk, project.canvas.durationSeconds);
+      const consumers = scConsumers[idx];
+      if (consumers.length === 0) {
+        const lbl = `a${idx}_main`;
+        filterParts.push(`[${inputIdx}:a]${ops}[${lbl}]`);
+        mainLabels[idx] = lbl;
+      } else {
+        const splitCount = 1 + consumers.length;
+        const mainLbl = `a${idx}_main`;
+        let outPads = `[${mainLbl}]`;
+        consumers.forEach((duckerIdx, ck) => {
+          const scLbl = `a${idx}_sc${ck}`;
+          outPads += `[${scLbl}]`;
+          scLabelsForDucker.set(duckerIdx, scLbl);
+        });
+        filterParts.push(`[${inputIdx}:a]${ops},asplit=${splitCount}${outPads}`);
+        mainLabels[idx] = mainLbl;
+      }
     }
-    filterParts.push(
-      `${mixInputs}amix=inputs=${muxTracks.length}:duration=longest:dropout_transition=0[aout]`
-    );
+
+    const finalLabels: string[] = [];
+    for (let idx = 0; idx < muxTracks.length; idx++) {
+      const trk = muxTracks[idx];
+      const scLbl = scLabelsForDucker.get(idx);
+      if (scLbl) {
+        const duckMag = Math.max(1, Math.min(36, Math.abs(trk.duckDb ?? -12)));
+        const ratio = Math.max(2, Math.min(16, 1 + duckMag / 3));
+        const finalLbl = `a${idx}_duck`;
+        filterParts.push(
+          `[${mainLabels[idx]}][${scLbl}]sidechaincompress=threshold=0.04:ratio=${ratio.toFixed(2)}:attack=20:release=250[${finalLbl}]`
+        );
+        finalLabels.push(`[${finalLbl}]`);
+      } else {
+        finalLabels.push(`[${mainLabels[idx]}]`);
+      }
+    }
+
+    if (finalLabels.length === 1) {
+      filterParts.push(`${finalLabels[0]}loudnorm=I=-15:TP=-1.5:LRA=9[aout]`);
+    } else {
+      filterParts.push(
+        `${finalLabels.join('')}amix=inputs=${finalLabels.length}:duration=longest:dropout_transition=0,loudnorm=I=-15:TP=-1.5:LRA=9[aout]`
+      );
+    }
+
     ffmpegArgs.push(
       '-filter_complex',
       filterParts.join(';'),
@@ -338,6 +546,10 @@ export class KinetaMcpServer {
           frameIndex: { type: 'integer', minimum: 0 },
           timeSec: { type: 'number', minimum: 0 },
           previewWidth: { type: 'integer', minimum: 128, maximum: 1280 },
+          renderPass: {
+            type: 'string',
+            enum: ['beauty', 'depth', 'normal', 'wireframe', 'silhouette'],
+          },
         },
       },
     },
@@ -357,13 +569,17 @@ export class KinetaMcpServer {
           cols: { type: 'integer', minimum: 1, maximum: 8 },
           rows: { type: 'integer', minimum: 1, maximum: 6 },
           tileWidth: { type: 'integer', minimum: 128, maximum: 960 },
+          renderPass: {
+            type: 'string',
+            enum: ['beauty', 'depth', 'normal', 'wireframe', 'silhouette'],
+          },
         },
       },
     },
     {
       name: 'kineta_probe_audio',
       description:
-        'Probes a local audio file via ffprobe and ffmpeg volumedetect/silencedetect to return duration, loudness, and silence intervals.',
+        'Probes a local audio file via ffprobe, volumedetect/silencedetect, and mono PCM analysis to return duration, loudness, silences, per-frame energy bands, mouthOpen, and beat timestamps.',
       inputSchema: {
         type: 'object',
         required: ['audioPath'],
@@ -371,8 +587,40 @@ export class KinetaMcpServer {
           audioPath: { type: 'string' },
           silenceNoiseDb: { type: 'number' },
           minSilenceSec: { type: 'number', minimum: 0.05 },
+          fps: { type: 'number', minimum: 1, maximum: 120 },
         },
       },
+    },
+    {
+      name: 'kineta_patch_scene',
+      description:
+        'Applies RFC 6902 JSON Patch operations (add, replace, remove) to a scene object or scenePath, validates against KINETA schema before committing, and returns the contentHash.',
+      inputSchema: {
+        type: 'object',
+        required: ['operations'],
+        properties: {
+          scenePath: { type: 'string' },
+          scene: { type: 'object' },
+          operations: {
+            type: 'array',
+            items: {
+              type: 'object',
+              required: ['op', 'path'],
+              properties: {
+                op: { type: 'string', enum: ['add', 'replace', 'remove'] },
+                path: { type: 'string' },
+                value: {},
+              },
+            },
+          },
+        },
+      },
+    },
+    {
+      name: 'kineta_list_presets',
+      description:
+        'Returns production-ready material (PBR/Cel/Water/Glass), lighting, and camera rig JSON presets for instant scene authoring.',
+      inputSchema: { type: 'object', properties: {} },
     },
     {
       name: 'kineta_render_video',
@@ -445,7 +693,7 @@ export class KinetaMcpServer {
           },
           serverInfo: {
             name: 'kineta-mcp',
-            version: '0.3.0',
+            version: '1.0.0',
           },
         },
       };
@@ -530,11 +778,13 @@ export class KinetaMcpServer {
               ? Math.round(args.timeSec * fps)
               : 0;
         const previewWidth = typeof args.previewWidth === 'number' ? args.previewWidth : 640;
+        const renderPass = normalizeRenderPass(args.renderPass);
 
         const { width, height, rgba, evaluated } = renderHeadlessPreviewRgba(
           project,
           frameIdx,
-          previewWidth
+          previewWidth,
+          renderPass
         );
         const png = encodeRgbaToPng(width, height, rgba);
         const evalMeta = evaluateSceneFrame(project, frameIdx);
@@ -552,6 +802,7 @@ export class KinetaMcpServer {
                 {
                   frameIndex: evaluated.frameIndex,
                   timeSec: evaluated.timeSec,
+                  renderPass,
                   contentHash: evalMeta.contentHash,
                   activeLayers: evaluated.layers.map((l) => l.id),
                 },
@@ -576,6 +827,7 @@ export class KinetaMcpServer {
         const cols = Math.max(1, Math.min(8, Number(args.cols ?? 4)));
         const rows = Math.max(1, Math.min(6, Number(args.rows ?? 2)));
         const tileWidth = Math.max(128, Math.min(960, Number(args.tileWidth ?? 480)));
+        const renderPass = normalizeRenderPass(args.renderPass);
         const maxSlots = cols * rows;
         const fps = Math.max(1, project.canvas.fps);
         const totalFrames = getTotalFrameCount(project);
@@ -620,7 +872,7 @@ export class KinetaMcpServer {
           const frameIdx = Math.max(0, Math.min(totalFrames - 1, Math.round(t * fps)));
           frameIndices.push(frameIdx);
 
-          const tile = renderHeadlessPreviewRgba(project, frameIdx, tileW);
+          const tile = renderHeadlessPreviewRgba(project, frameIdx, tileW, renderPass);
           contentHashes.push(evaluateSceneFrame(project, frameIdx).contentHash);
 
           const col = idx % cols;
@@ -669,6 +921,7 @@ export class KinetaMcpServer {
                   height: sheetH,
                   cols,
                   rows,
+                  renderPass,
                   timestampsSec,
                   frameIndices,
                   contentHashes,
@@ -709,6 +962,7 @@ export class KinetaMcpServer {
           0.05,
           Number.isFinite(Number(args.minSilenceSec)) ? Number(args.minSilenceSec) : 0.4
         );
+        const targetFps = Math.max(1, Math.min(120, Number.isFinite(Number(args.fps)) ? Number(args.fps) : 30));
 
         try {
           const { stdout: probeOut } = await execFileAsync(
@@ -774,6 +1028,114 @@ export class KinetaMcpServer {
             });
           }
 
+          // Deterministic 22050 Hz mono float32 PCM spectral & envelope analysis
+          const analysisSampleRate = 22050;
+          const pcmBytes = await new Promise<Buffer>((resolve, reject) => {
+            const child = spawn(
+              'ffmpeg',
+              [
+                '-hide_banner',
+                '-nostats',
+                '-i',
+                resolved,
+                '-vn',
+                '-ac',
+                '1',
+                '-ar',
+                String(analysisSampleRate),
+                '-f',
+                'f32le',
+                'pipe:1',
+              ],
+              { cwd: REPO_ROOT, shell: false, stdio: ['ignore', 'pipe', 'ignore'] }
+            );
+            const chunks: Buffer[] = [];
+            let totalBytes = 0;
+            const maxBytes = analysisSampleRate * 4 * 180;
+            child.stdout.on('data', (chunk: Buffer) => {
+              if (totalBytes < maxBytes) {
+                const take = Math.min(chunk.length, maxBytes - totalBytes);
+                chunks.push(take === chunk.length ? chunk : chunk.subarray(0, take));
+                totalBytes += take;
+              }
+            });
+            child.on('error', reject);
+            child.on('close', (code) => {
+              if (code === 0) resolve(Buffer.concat(chunks));
+              else reject(new Error(`ffmpeg PCM decode exited with code ${code ?? -1}`));
+            });
+          });
+
+          const totalSamples = Math.floor(pcmBytes.length / 4);
+          const samplesPerFrame = Math.max(1, Math.round(analysisSampleRate / targetFps));
+          const alphaLow = 1 - Math.exp((-2 * Math.PI * 300) / analysisSampleRate);
+          const alphaMid = 1 - Math.exp((-2 * Math.PI * 2500) / analysisSampleRate);
+
+          const frames: Array<{
+            frameIndex: number;
+            timeSec: number;
+            rms: number;
+            lowBand: number;
+            midBand: number;
+            highBand: number;
+            mouthOpen: number;
+          }> = [];
+          const beatTimestampsSec: number[] = [];
+
+          let lpLow = 0;
+          let lpMid = 0;
+          let prevEnergy = 0;
+          let fluxAvg = 0;
+          let lastBeatSec = -1;
+
+          for (let f = 0; f * samplesPerFrame < totalSamples; f++) {
+            const startSample = f * samplesPerFrame;
+            const endSample = Math.min(totalSamples, startSample + samplesPerFrame);
+            const count = Math.max(1, endSample - startSample);
+            let sumSq = 0;
+            let sumLowSq = 0;
+            let sumMidSq = 0;
+            let sumHighSq = 0;
+
+            for (let s = startSample; s < endSample; s++) {
+              const x = pcmBytes.readFloatLE(s * 4);
+              lpLow += alphaLow * (x - lpLow);
+              lpMid += alphaMid * (x - lpMid);
+              const mid = lpMid - lpLow;
+              const high = x - lpMid;
+              sumSq += x * x;
+              sumLowSq += lpLow * lpLow;
+              sumMidSq += mid * mid;
+              sumHighSq += high * high;
+            }
+
+            const rms = Math.sqrt(sumSq / count);
+            const lowBand = Math.sqrt(sumLowSq / count);
+            const midBand = Math.sqrt(sumMidSq / count);
+            const highBand = Math.sqrt(sumHighSq / count);
+            const mouthOpen = Math.min(1, rms * 3.5);
+            const timeSec = Number((f / targetFps).toFixed(4));
+
+            frames.push({
+              frameIndex: f,
+              timeSec,
+              rms: Number(rms.toFixed(5)),
+              lowBand: Number(lowBand.toFixed(5)),
+              midBand: Number(midBand.toFixed(5)),
+              highBand: Number(highBand.toFixed(5)),
+              mouthOpen: Number(mouthOpen.toFixed(4)),
+            });
+
+            const energy = lowBand * 0.65 + rms * 0.35;
+            const flux = Math.max(0, energy - prevEnergy);
+            fluxAvg = fluxAvg * 0.88 + flux * 0.12;
+            if (flux > Math.max(0.035, fluxAvg * 2.15) && timeSec - lastBeatSec >= 0.22) {
+              beatTimestampsSec.push(timeSec);
+              lastBeatSec = timeSec;
+            }
+            prevEnergy = energy;
+          }
+
           return {
             content: [
               {
@@ -789,6 +1151,9 @@ export class KinetaMcpServer {
                     meanVolumeDb: meanMatch ? Number(meanMatch[1]) : null,
                     maxVolumeDb: maxMatch ? Number(maxMatch[1]) : null,
                     silences,
+                    fps: targetFps,
+                    beatTimestampsSec,
+                    frames,
                   },
                   null,
                   2
@@ -810,6 +1175,274 @@ export class KinetaMcpServer {
             isError: true,
           };
         }
+      }
+
+      case 'kineta_patch_scene': {
+        const ops = Array.isArray(args.operations) ? (args.operations as JsonPatchOp[]) : [];
+        const rawScenePath = typeof args.scenePath === 'string' && args.scenePath ? args.scenePath : undefined;
+        let baseDoc: unknown = args.scene;
+        let resolvedPath: string | undefined;
+
+        try {
+          if (rawScenePath) {
+            resolvedPath = resolveProjectPath(rawScenePath, REPO_ROOT);
+            if (!fs.existsSync(resolvedPath) || !fs.statSync(resolvedPath).isFile()) {
+              return {
+                content: [
+                  {
+                    type: 'text',
+                    text: JSON.stringify({ ok: false, error: `Scene file not found: ${resolvedPath}` }),
+                  },
+                ],
+                isError: true,
+              };
+            }
+            if (baseDoc === undefined) {
+              baseDoc = JSON.parse(fs.readFileSync(resolvedPath, 'utf-8')) as unknown;
+            }
+          }
+
+          if (baseDoc === undefined) {
+            return {
+              content: [
+                {
+                  type: 'text',
+                  text: JSON.stringify({ ok: false, error: 'Provide either scenePath or scene.' }),
+                },
+              ],
+              isError: true,
+            };
+          }
+
+          const patched = applyJsonPatchOps(baseDoc, ops);
+          const validation = validateKinetaProject(patched);
+          if (!validation.valid) {
+            return {
+              content: [
+                {
+                  type: 'text',
+                  text: JSON.stringify({ ok: false, valid: false, validation }, null, 2),
+                },
+              ],
+              isError: true,
+            };
+          }
+
+          if (resolvedPath) {
+            fs.writeFileSync(resolvedPath, `${JSON.stringify(patched, null, 2)}\n`, 'utf-8');
+          }
+          const evalFrame0 = evaluateSceneFrame(patched as KinetaProject, 0);
+
+          return {
+            content: [
+              {
+                type: 'text',
+                text: JSON.stringify(
+                  {
+                    ok: true,
+                    valid: true,
+                    opsApplied: ops.length,
+                    scenePath: resolvedPath ?? null,
+                    contentHash: evalFrame0.contentHash,
+                    scene: resolvedPath ? undefined : patched,
+                  },
+                  null,
+                  2
+                ),
+              },
+            ],
+          };
+        } catch (err) {
+          return {
+            content: [
+              {
+                type: 'text',
+                text: JSON.stringify({
+                  ok: false,
+                  error: err instanceof Error ? err.message : 'JSON patch failed',
+                }),
+              },
+            ],
+            isError: true,
+          };
+        }
+      }
+
+      case 'kineta_list_presets': {
+        const presets = {
+          materials: {
+            'pbr-chrome': {
+              shadingModel: 'pbr',
+              color: '#DCE4EC',
+              metalness: 0.96,
+              roughness: 0.14,
+            },
+            'cel-anime': {
+              shadingModel: 'cel',
+              color: '#5C9CFF',
+              metalness: 0.05,
+              roughness: 0.6,
+              celBands: 3,
+              outlineWidth: 2.2,
+              outlineColor: '#121216',
+              rimColor: '#B8DCFF',
+              rimPower: 2.5,
+              rimIntensity: 0.55,
+            },
+            'clear-water': {
+              shadingModel: 'water',
+              color: '#196B8C',
+              metalness: 0.12,
+              roughness: 0.08,
+              ior: 1.333,
+              transmission: 0.62,
+              proceduralTexture: {
+                type: 'waterRipple',
+                scale: 2.4,
+                octaves: 3,
+                colorA: '#135470',
+                colorB: '#5BC2E0',
+                bumpStrength: 0.55,
+                speed: 1.8,
+                seed: 21,
+              },
+            },
+            'frosted-glass': {
+              shadingModel: 'glass',
+              color: '#D8EEFA',
+              metalness: 0.05,
+              roughness: 0.22,
+              ior: 1.5,
+              transmission: 0.78,
+            },
+            'wood-grain': {
+              shadingModel: 'pbr',
+              color: '#8D5B34',
+              metalness: 0.02,
+              roughness: 0.68,
+              proceduralTexture: {
+                type: 'wood',
+                scale: 3.2,
+                octaves: 3,
+                colorA: '#5E381B',
+                colorB: '#B07645',
+                bumpStrength: 0.35,
+                seed: 9,
+              },
+            },
+            marble: {
+              shadingModel: 'pbr',
+              color: '#EDEBE6',
+              metalness: 0.04,
+              roughness: 0.24,
+              proceduralTexture: {
+                type: 'marble',
+                scale: 2.6,
+                octaves: 4,
+                colorA: '#F2F0EC',
+                colorB: '#5B626E',
+                bumpStrength: 0.18,
+                seed: 14,
+              },
+            },
+          },
+          lighting: {
+            'cinema-three-point': [
+              {
+                id: 'key-sun',
+                type: 'directional',
+                color: '#FFEAD2',
+                intensity: 1.45,
+                direction: [-0.6, -1.0, -0.5],
+                castShadow: true,
+                shadowMapSize: 1024,
+                shadowBias: 0.002,
+              },
+              {
+                id: 'fill-hemi',
+                type: 'hemisphere',
+                color: '#93B7FF',
+                groundColor: '#2B221E',
+                intensity: 0.55,
+              },
+              {
+                id: 'rim-spot',
+                type: 'point',
+                color: '#7DD3FC',
+                intensity: 1.15,
+                position: [320, 260, -280],
+              },
+            ],
+            'sunset-godrays': [
+              {
+                id: 'sunset-key',
+                type: 'directional',
+                color: '#FFAE6D',
+                intensity: 1.7,
+                direction: [0.45, -0.35, -0.82],
+                castShadow: true,
+                shadowMapSize: 1024,
+              },
+              {
+                id: 'sky-ambient',
+                type: 'hemisphere',
+                color: '#FFA575',
+                groundColor: '#1E2433',
+                intensity: 0.48,
+              },
+            ],
+            'noir-rim': [
+              {
+                id: 'noir-spot',
+                type: 'spot',
+                color: '#F5F5F0',
+                intensity: 1.85,
+                position: [-260, 340, 120],
+                direction: [0.45, -0.8, -0.3],
+                spotAngleDeg: 38,
+                spotPenumbra: 0.35,
+                castShadow: true,
+              },
+              {
+                id: 'noir-ambient',
+                type: 'ambient',
+                color: '#1F2536',
+                intensity: 0.22,
+              },
+            ],
+          },
+          cameraRigs: {
+            'orbit-hero': {
+              position: [0, 120, 520],
+              target: [0, 30, 0],
+              fovDeg: 42,
+              orbit: { enabled: true, angularSpeedDegPerSec: 18, radius: 520, elevationDeg: 14 },
+            },
+            'follow-runner': {
+              position: [0, 140, 480],
+              target: [0, 50, 0],
+              fovDeg: 45,
+              follow: {
+                targetLayerId: 'hero',
+                offset: [0, 95, 360],
+                lookAheadOffset: [0, 40, 0],
+                damping: 0.14,
+              },
+            },
+            'dolly-push': {
+              position: [0, 80, 620],
+              target: [0, 45, 0],
+              fovDeg: 38,
+              keyframes: [
+                { timeSec: 0, position: [0, 80, 620], fovDeg: 42, easing: 'easeInOutCubic' },
+                { timeSec: 4, position: [40, 65, 340], fovDeg: 34, easing: 'easeOutCubic' },
+              ],
+            },
+          },
+        };
+        return {
+          content: [{ type: 'text', text: JSON.stringify(presets, null, 2) }],
+        };
       }
 
       case 'kineta_render_video': {

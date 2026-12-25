@@ -5,8 +5,25 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
-import { KinetaMcpServer } from '../packages/kineta-mcp/src/server';
-import { clearPhysicsSnapshotCache, simulatePhysicsUpToFrame } from '../packages/kineta-physics/src/solver';
+import { applyJsonPatchOps, KinetaMcpServer } from '../packages/kineta-mcp/src/server';
+import {
+  clearClothSnapshotCache,
+  clearFluidSnapshotCache,
+  clearPhysicsSnapshotCache,
+  evaluateVoronoiFracture,
+  simulateClothUpToFrame,
+  simulateFluidUpToFrame,
+  simulatePhysicsUpToFrame,
+} from '../packages/kineta-physics/src';
+import {
+  createMinimalGlbDataUri,
+  morphSvgPolylines,
+  parseGlbBuffer,
+  parseSvgPathToPolylines,
+  solveFabrikIK,
+  solveTwoBoneIK,
+  trimSvgPolylines,
+} from '../packages/kineta-render/src';
 import { evaluateSceneFrame } from '../packages/kineta-schema/src/evaluator';
 import type { KinetaProject } from '../packages/kineta-schema/src/types';
 import { validateKinetaProject } from '../packages/kineta-schema/src/validator';
@@ -16,6 +33,7 @@ const execFileAsync = promisify(execFile);
 async function main(): Promise<void> {
   const examples = [
     'examples/showcase.kineta.json',
+    'examples/cinema-v1-showcase.kineta.json',
     'examples/vertical-short.kineta.json',
     'examples/tech-explainer.kineta.json',
     'examples/physics-27d-showcase.kineta.json',
@@ -79,7 +97,6 @@ async function main(): Promise<void> {
   const rigEval = evaluateSceneFrame(rigProject, 0);
   const childEv = rigEval.layers.find((l) => l.id === 'child-hand');
   assert.ok(childEv, 'Expected child-hand evaluated layer');
-  // Rotating [0, 50, 0] around Z by +90 deg gives [-50, 0, 0], translated by [100, 0, 0] => [50, 0, 0]
   assert.ok(Math.abs(childEv.position[0] - 50) < 0.01, `Expected child world X ~ 50, got ${childEv.position[0]}`);
   assert.ok(Math.abs(childEv.position[1]) < 0.01, `Expected child world Y ~ 0, got ${childEv.position[1]}`);
 
@@ -93,7 +110,7 @@ async function main(): Promise<void> {
   );
   console.log('[PASS] parent-child hierarchy M_parent * M_local & cycle detection');
 
-  // Verify Physics Determinism & Box-vs-Sphere Collision Response
+  // Verify Rigid-Body Physics Determinism & Colliders
   const physicsScene = JSON.parse(
     fs.readFileSync(path.resolve(process.cwd(), 'examples/physics-27d-showcase.kineta.json'), 'utf-8')
   ) as KinetaProject;
@@ -106,27 +123,15 @@ async function main(): Promise<void> {
   void simulatePhysicsUpToFrame(physicsScene, 300);
   const snap120Backward = simulatePhysicsUpToFrame(physicsScene, 120);
   const eval120Backward = evaluateSceneFrame(physicsScene, 120);
-  assert.equal(
-    snap120Forward.stateHash,
-    snap120Backward.stateHash,
-    'Physics snapshot hash mismatch after scrubbing backward from frame 300 to 120'
-  );
-  assert.equal(
-    eval120Forward.contentHash,
-    eval120Backward.contentHash,
-    'Scene contentHash mismatch after physics scrub backward from frame 300 to 120'
-  );
+  assert.equal(snap120Forward.stateHash, snap120Backward.stateHash);
+  assert.equal(eval120Forward.contentHash, eval120Backward.contentHash);
 
   const snap45Warm = simulatePhysicsUpToFrame(physicsScene, 45);
   clearPhysicsSnapshotCache();
   const snap45Cold = simulatePhysicsUpToFrame(physicsScene, 45);
-  assert.equal(snap45Warm.stateHash, snap45Cold.stateHash, 'Cold vs warm cache physics hash mismatch at frame 45');
-  assert.ok(snap120Forward.bodies['physics-cube'], 'Expected physics-cube body state');
-  assert.notDeepEqual(
-    snap0.bodies['physics-cube'].position,
-    snap120Forward.bodies['physics-cube'].position,
-    'Expected physics-cube position to advance under gravity/velocity'
-  );
+  assert.equal(snap45Warm.stateHash, snap45Cold.stateHash);
+  assert.ok(snap120Forward.bodies['physics-cube']);
+  assert.notDeepEqual(snap0.bodies['physics-cube'].position, snap120Forward.bodies['physics-cube'].position);
 
   const forestScene = JSON.parse(
     fs.readFileSync(path.resolve(process.cwd(), 'examples/forest-3d-rig-showcase.kineta.json'), 'utf-8')
@@ -134,19 +139,115 @@ async function main(): Promise<void> {
   clearPhysicsSnapshotCache();
   const orbSnap0 = simulatePhysicsUpToFrame(forestScene, 0);
   const orbSnap90 = simulatePhysicsUpToFrame(forestScene, 90);
-  assert.notDeepEqual(
-    orbSnap0.bodies['orb-collider']?.position,
-    orbSnap90.bodies['orb-collider']?.position,
-    'Expected orb-collider dynamic sphere to move and collide'
-  );
+  assert.notDeepEqual(orbSnap0.bodies['orb-collider']?.position, orbSnap90.bodies['orb-collider']?.position);
   console.log(
     `[PASS] physics determinism & colliders | f45=${snap45Cold.stateHash} | f120=${snap120Forward.stateHash}`
   );
 
-  // Verify MCP kineta_render_frame returns deterministic, non-trivial shaded PNGs
+  // Verify v1.0 Eulerian Fluid, Verlet Cloth, and Voronoi Fracture Determinism
+  clearFluidSnapshotCache();
+  const fluidCfg = {
+    id: 'test-fire',
+    preset: 'fire' as const,
+    gridSize: 20,
+    boundsSize: [140, 200, 140] as [number, number, number],
+    nozzlePosition: [0, -70, 0] as [number, number, number],
+    nozzleRadius: 22,
+    velocity: [0, 120, 0] as [number, number, number],
+    buoyancy: 1.8,
+    vorticity: 1.2,
+    dissipation: 0.97,
+    temperature: 1.4,
+    seed: 101,
+  };
+  const fluidWarm = simulateFluidUpToFrame(fluidCfg, 50, 30);
+  clearFluidSnapshotCache();
+  const fluidCold = simulateFluidUpToFrame(fluidCfg, 50, 30);
+  assert.equal(fluidWarm.stateHash, fluidCold.stateHash, 'Fluid solver scrub hash mismatch');
+  assert.ok(fluidCold.density.some((v) => v > 0.05), 'Expected active fluid plume density');
+
+  clearClothSnapshotCache();
+  const clothCfg = {
+    id: 'test-banner',
+    rows: 8,
+    cols: 10,
+    spacing: 14,
+    pinIndices: [0, 10, 20, 30, 40, 50, 60, 70],
+    stiffness: 0.88,
+    wind: [90, 10, 24] as [number, number, number],
+    turbulence: 35,
+    damping: 0.985,
+    seed: 17,
+  };
+  const cloth0 = simulateClothUpToFrame(clothCfg, 0, 30);
+  const clothWarm = simulateClothUpToFrame(clothCfg, 45, 30);
+  clearClothSnapshotCache();
+  const clothCold = simulateClothUpToFrame(clothCfg, 45, 30);
+  assert.equal(clothWarm.stateHash, clothCold.stateHash, 'Cloth solver scrub hash mismatch');
+  assert.notEqual(cloth0.stateHash, clothCold.stateHash, 'Expected cloth vertices to deform in wind');
+
+  const preShatter = evaluateVoronoiFracture(
+    { triggerTimeSec: 2.0, shards: 10, impulseStrength: 240, seed: 77 },
+    50,
+    1.2
+  );
+  const postShatterA = evaluateVoronoiFracture(
+    { triggerTimeSec: 2.0, shards: 10, impulseStrength: 240, seed: 77 },
+    50,
+    2.6
+  );
+  const postShatterB = evaluateVoronoiFracture(
+    { triggerTimeSec: 2.0, shards: 10, impulseStrength: 240, seed: 77 },
+    50,
+    2.6
+  );
+  assert.equal(preShatter.shattered, false);
+  assert.equal(postShatterA.shattered, true);
+  assert.equal(postShatterA.shards.length, 10);
+  assert.equal(postShatterA.stateHash, postShatterB.stateHash, 'Voronoi fracture non-deterministic');
+  console.log(
+    `[PASS] fluid + cloth + fracture determinism | fluid=${fluidCold.stateHash} | cloth=${clothCold.stateHash}`
+  );
+
+  // Verify Two-Bone & FABRIK IK + Binary GLB Parsing + SVG Morph/Trim
+  const twoBone = solveTwoBoneIK([0, 0, 0], 60, 50, [65, 45, 10], [0, 0, 1]);
+  const dist2B = Math.hypot(twoBone.endPos[0] - 65, twoBone.endPos[1] - 45, twoBone.endPos[2] - 10);
+  assert.ok(dist2B < 0.25, `Two-bone IK missed target by ${dist2B}`);
+
+  const fabrik = solveFabrikIK(
+    [
+      [0, 0, 0],
+      [0, 40, 0],
+      [0, 80, 0],
+      [0, 120, 0],
+    ],
+    [40, 40, 40],
+    [55, 70, 20],
+    14
+  );
+  const endFabrik = fabrik[fabrik.length - 1];
+  const distFabrik = Math.hypot(endFabrik[0] - 55, endFabrik[1] - 70, endFabrik[2] - 20);
+  assert.ok(distFabrik < 0.5, `FABRIK missed target by ${distFabrik}`);
+
+  const glbUri = createMinimalGlbDataUri(60);
+  const glbBytes = Buffer.from(glbUri.split(',')[1], 'base64');
+  assert.equal(glbBytes.readUInt32LE(0), 0x46546c67, 'Expected binary glTF magic header');
+  const parsedGlb = parseGlbBuffer(new Uint8Array(glbBytes));
+  assert.ok(parsedGlb && parsedGlb.mesh.positions.length >= 12 && parsedGlb.mesh.indices.length >= 12);
+
+  const svgA = parseSvgPathToPolylines('M -100 0 L 0 -50 L 100 0 L 0 50 Z');
+  const svgB = parseSvgPathToPolylines('M -100 -20 L 100 -20 L 100 20 L -100 20 Z');
+  const morphed = morphSvgPolylines(svgA, svgB, 0.5);
+  const trimmed = trimSvgPolylines(morphed, 0.1, 0.75, 0);
+  assert.ok(morphed.length === 1 && morphed[0].points.length === 64, 'Expected 64-sample SVG morph');
+  assert.ok(trimmed.length === 1 && trimmed[0].points.length >= 2, 'Expected valid trimmed SVG polyline');
+  console.log('[PASS] Two-Bone/FABRIK IK, binary .glb parser, and SVG morph/trim');
+
+  // Verify MCP kineta_render_frame across all showcase scenes & render passes
   const mcp = new KinetaMcpServer();
   for (const rel of [
     'examples/showcase.kineta.json',
+    'examples/cinema-v1-showcase.kineta.json',
     'examples/physics-27d-showcase.kineta.json',
     'examples/forest-3d-rig-showcase.kineta.json',
   ]) {
@@ -154,14 +255,14 @@ async function main(): Promise<void> {
       fs.readFileSync(path.resolve(process.cwd(), rel), 'utf-8')
     );
 
-    const renderOnce = async () => {
+    const renderOnce = async (renderPass: 'beauty' | 'depth' = 'beauty') => {
       const res = (await mcp.handleRequest({
         jsonrpc: '2.0',
         id: 42,
         method: 'tools/call',
         params: {
           name: 'kineta_render_frame',
-          arguments: { scene: scenePayload, frameIndex: 96, previewWidth: 480 },
+          arguments: { scene: scenePayload, frameIndex: 96, previewWidth: 480, renderPass },
         },
       })) as { result: { content: Array<{ type: string; data?: string }> } };
 
@@ -170,8 +271,8 @@ async function main(): Promise<void> {
       return Buffer.from(imgPart.data, 'base64');
     };
 
-    const pngA = await renderOnce();
-    const pngB = await renderOnce();
+    const pngA = await renderOnce('beauty');
+    const pngB = await renderOnce('beauty');
     assert.equal(pngA.subarray(0, 8).toString('hex'), '89504e470d0a1a0a', `Invalid PNG signature for ${rel}`);
     assert.equal(pngA.readUInt32BE(16), 480, `Expected PNG width 480 for ${rel}`);
     assert.equal(pngA.readUInt32BE(20), 270, `Expected PNG height 270 for ${rel}`);
@@ -182,6 +283,59 @@ async function main(): Promise<void> {
     assert.equal(shaA, shaB, `Non-deterministic headless PNG output on ${rel}`);
     console.log(`[PASS] kineta-mcp kineta_render_frame (${rel}) PNG=${pngA.length} bytes sha256=${shaA}`);
   }
+
+  // Verify beauty vs depth pass separation & RFC 6902 patch + presets
+  const cinemaScene = JSON.parse(
+    fs.readFileSync(path.resolve(process.cwd(), 'examples/cinema-v1-showcase.kineta.json'), 'utf-8')
+  ) as KinetaProject;
+  const depthRes = (await mcp.handleRequest({
+    jsonrpc: '2.0',
+    id: 421,
+    method: 'tools/call',
+    params: {
+      name: 'kineta_render_frame',
+      arguments: { scene: cinemaScene, frameIndex: 60, previewWidth: 320, renderPass: 'depth' },
+    },
+  })) as { result: { content: Array<{ type: string; data?: string }> } };
+  const depthPng = Buffer.from(depthRes.result.content.find((c) => c.type === 'image')?.data ?? '', 'base64');
+  assert.equal(depthPng.subarray(0, 8).toString('hex'), '89504e470d0a1a0a');
+
+  const patchedInline = applyJsonPatchOps(cinemaScene, [
+    { op: 'replace', path: '/meta/title', value: 'Patched Cinema Test' },
+  ]) as KinetaProject;
+  assert.equal(patchedInline.meta.title, 'Patched Cinema Test');
+  assert.notEqual(cinemaScene.meta.title, 'Patched Cinema Test', 'applyJsonPatchOps should not mutate input');
+
+  const patchToolRes = (await mcp.handleRequest({
+    jsonrpc: '2.0',
+    id: 422,
+    method: 'tools/call',
+    params: {
+      name: 'kineta_patch_scene',
+      arguments: {
+        scene: cinemaScene,
+        operations: [{ op: 'replace', path: '/camera/fov', value: 50 }],
+      },
+    },
+  })) as { result: { isError?: boolean; content: Array<{ type: string; text?: string }> } };
+  assert.notEqual(patchToolRes.result.isError, true);
+  const patchJson = JSON.parse(patchToolRes.result.content[0]?.text ?? '{}') as { ok?: boolean; valid?: boolean };
+  assert.equal(patchJson.ok, true);
+  assert.equal(patchJson.valid, true);
+
+  const presetsRes = (await mcp.handleRequest({
+    jsonrpc: '2.0',
+    id: 423,
+    method: 'tools/call',
+    params: { name: 'kineta_list_presets', arguments: {} },
+  })) as { result: { content: Array<{ type: string; text?: string }> } };
+  const presetsJson = JSON.parse(presetsRes.result.content[0]?.text ?? '{}') as {
+    materials?: Record<string, unknown>;
+    lighting?: Record<string, unknown>;
+    cameraRigs?: Record<string, unknown>;
+  };
+  assert.ok(presetsJson.materials?.['pbr-chrome'] && presetsJson.lighting?.['cinema-three-point']);
+  console.log('[PASS] renderPass=depth, kineta_patch_scene (RFC 6902), and kineta_list_presets');
 
   // Verify MCP kineta_render_contact_sheet returns a valid multi-panel storyboard PNG
   const sheetRes = (await mcp.handleRequest({
@@ -208,10 +362,11 @@ async function main(): Promise<void> {
   assert.equal(sheetMeta.frameIndices?.length, 8, 'Expected 8 contact sheet tiles');
   console.log(`[PASS] kineta-mcp kineta_render_contact_sheet PNG=${sheetPng.length} bytes`);
 
-  // Smoke-test kineta_probe_audio + kineta_render_video Node/FFmpeg fallback in temp dir
+  // Smoke-test kineta_probe_audio (with PCM bands + beatTimestamps) + kineta_render_video with pro audio muxing
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'kineta-verify-'));
   try {
     const tmpWav = path.join(tmpDir, 'tone.wav');
+    const tmpVoiceWav = path.join(tmpDir, 'voice.wav');
     const tmpScene = path.join(tmpDir, 'mini.kineta.json');
     const tmpMp4 = path.join(tmpDir, 'mini.mp4');
 
@@ -220,12 +375,24 @@ async function main(): Promise<void> {
       '-f',
       'lavfi',
       '-i',
-      'sine=frequency=440:duration=0.5',
+      'sine=frequency=440:duration=0.6',
       '-ar',
       '48000',
       '-ac',
       '2',
       tmpWav,
+    ]);
+    await execFileAsync('ffmpeg', [
+      '-y',
+      '-f',
+      'lavfi',
+      '-i',
+      'sine=frequency=220:duration=0.4',
+      '-ar',
+      '48000',
+      '-ac',
+      '2',
+      tmpVoiceWav,
     ]);
 
     const probeRes = (await mcp.handleRequest({
@@ -234,7 +401,7 @@ async function main(): Promise<void> {
       method: 'tools/call',
       params: {
         name: 'kineta_probe_audio',
-        arguments: { audioPath: tmpWav },
+        arguments: { audioPath: tmpWav, fps: 24 },
       },
     })) as { result: { isError?: boolean; content: Array<{ type: string; text?: string }> } };
     assert.notEqual(probeRes.result.isError, true, `kineta_probe_audio failed: ${probeRes.result.content[0]?.text}`);
@@ -242,10 +409,16 @@ async function main(): Promise<void> {
       ok?: boolean;
       durationSec?: number;
       sampleRate?: number;
+      frames?: Array<{ rms: number; mouthOpen: number }>;
+      beatTimestampsSec?: number[];
     };
     assert.equal(probeJson.ok, true);
     assert.ok((probeJson.durationSec ?? 0) >= 0.4, 'Expected probed duration >= 0.4s');
-    console.log(`[PASS] kineta-mcp kineta_probe_audio duration=${probeJson.durationSec}s sr=${probeJson.sampleRate}`);
+    assert.ok((probeJson.frames?.length ?? 0) >= 10, 'Expected per-frame PCM audio envelope samples');
+    assert.ok(Array.isArray(probeJson.beatTimestampsSec), 'Expected beatTimestampsSec array');
+    console.log(
+      `[PASS] kineta-mcp kineta_probe_audio duration=${probeJson.durationSec}s sr=${probeJson.sampleRate} frames=${probeJson.frames?.length}`
+    );
 
     const miniProject: KinetaProject = {
       version: '1.0',
@@ -253,7 +426,22 @@ async function main(): Promise<void> {
       canvas: { width: 128, height: 72, fps: 12, durationSeconds: 0.5, backgroundColor: '#121214' },
       camera: { position: [0, 0, 400], target: [0, 0, 0], fov: 45, near: 10, far: 4000 },
       lights: [{ id: 'amb', type: 'ambient', color: '#FFFFFF', intensity: 0.6 }],
-      audioTracks: [{ id: 'tone', src: tmpWav, startSec: 0, volume: 0.7 }],
+      audioTracks: [
+        { id: 'voice', src: tmpVoiceWav, startSec: 0, volume: 0.9 },
+        {
+          id: 'tone',
+          src: tmpWav,
+          startSec: 0,
+          volume: 0.7,
+          fadeInSec: 0.05,
+          fadeOutSec: 0.08,
+          trimStartSec: 0.05,
+          trimEndSec: 0.55,
+          duckUnderTrackId: 'voice',
+          duckDb: -12,
+          reverb: 0.25,
+        },
+      ],
       scenes: [
         {
           id: 'mini',
@@ -291,7 +479,7 @@ async function main(): Promise<void> {
     assert.equal(fs.existsSync(tmpMp4), true, 'Expected rendered MP4 file to exist');
     const mp4Size = fs.statSync(tmpMp4).size;
     assert.ok(mp4Size > 1000, `Unexpectedly small MP4 (${mp4Size} bytes)`);
-    console.log(`[PASS] kineta-mcp kineta_render_video MP4=${mp4Size} bytes`);
+    console.log(`[PASS] kineta-mcp kineta_render_video (multi-track sidechain ducking + loudnorm) MP4=${mp4Size} bytes`);
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }

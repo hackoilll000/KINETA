@@ -24,9 +24,22 @@ const VALID_PARTICLE_PRESETS = new Set([
   'data-stream',
   'rain',
 ]);
+const VALID_VOLUME_PRESETS = new Set(['steam', 'smoke', 'fire', 'clouds', 'magic-aura']);
 const VALID_RIG_MODES = new Set(['free', 'orbit', 'followLayer', 'dollyZoom']);
 const VALID_JOINT_TYPES = new Set(['spring', 'hinge', 'pendulum', 'gear', 'piston']);
 const VALID_CAPTION_STYLES = new Set(['word-pop-stroke', 'subtitle-rail', 'editorial-box']);
+const VALID_LIGHT_TYPES = new Set(['ambient', 'directional', 'point', 'spot', 'hemisphere']);
+const VALID_SHADING_MODELS = new Set(['pbr', 'cel', 'unlit', 'glass', 'water']);
+const VALID_PROCEDURAL_TEXTURES = new Set([
+  'perlin',
+  'worley',
+  'wood',
+  'marble',
+  'brick',
+  'waterRipple',
+  'grid',
+]);
+const VALID_MASK_MODES = new Set(['alpha', 'alphaInverted', 'luma']);
 const VALID_MESH_TYPES = new Set([
   'icosahedron',
   'octahedron',
@@ -39,12 +52,41 @@ const VALID_MESH_TYPES = new Set([
   'cone',
   'capsule',
   'plane',
+  'cloth',
+  'instanced',
   'customMesh',
   'gltf',
 ]);
 
 function isHexColor(value: unknown): boolean {
   return typeof value === 'string' && /^#([0-9a-fA-F]{6}|[0-9a-fA-F]{8})$/.test(value);
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function isFiniteNum(value: unknown): value is number {
+  return typeof value === 'number' && Number.isFinite(value);
+}
+
+function isVec2(value: unknown): value is [number, number] {
+  return (
+    Array.isArray(value) &&
+    value.length === 2 &&
+    isFiniteNum(value[0]) &&
+    isFiniteNum(value[1])
+  );
+}
+
+function isVec3(value: unknown): value is [number, number, number] {
+  return (
+    Array.isArray(value) &&
+    value.length === 3 &&
+    isFiniteNum(value[0]) &&
+    isFiniteNum(value[1]) &&
+    isFiniteNum(value[2])
+  );
 }
 
 function validateEnvironment(
@@ -76,6 +118,22 @@ function validateEnvironment(
       severity: 'error',
       message: 'environment.skyBottomColor must be a 6- or 8-digit hex color.',
       suggestion: 'Set "skyBottomColor": "#181B20".',
+    });
+  }
+  if (env.sunDirection !== undefined && !isVec3(env.sunDirection)) {
+    issues.push({
+      path: `${path}.sunDirection`,
+      severity: 'error',
+      message: 'environment.sunDirection must be a [x, y, z] direction tuple.',
+      suggestion: 'Set "sunDirection": [0.4, 0.7, 0.5].',
+    });
+  }
+  if (env.sunColor !== undefined && !isHexColor(env.sunColor)) {
+    issues.push({
+      path: `${path}.sunColor`,
+      severity: 'error',
+      message: 'environment.sunColor must be a 6- or 8-digit hex color.',
+      suggestion: 'Set "sunColor": "#FFF3D6".',
     });
   }
   if (env.fog !== undefined) {
@@ -148,24 +206,274 @@ function validateEnvironment(
       }
     }
   }
+  if (env.godRays !== undefined) {
+    if (!isRecord(env.godRays)) {
+      issues.push({
+        path: `${path}.godRays`,
+        severity: 'error',
+        message: 'environment.godRays must be an object.',
+        suggestion: 'Set "godRays": { "enabled": true, "intensity": 0.65, "decay": 0.94, "density": 0.85 }.',
+      });
+    } else {
+      if (typeof env.godRays.enabled !== 'boolean') {
+        issues.push({
+          path: `${path}.godRays.enabled`,
+          severity: 'error',
+          message: 'environment.godRays.enabled must be a boolean.',
+          suggestion: 'Set "enabled": true.',
+        });
+      }
+      if (!isFiniteNum(env.godRays.intensity) || env.godRays.intensity < 0) {
+        issues.push({
+          path: `${path}.godRays.intensity`,
+          severity: 'error',
+          message: 'environment.godRays.intensity must be >= 0.',
+          suggestion: 'Set "intensity": 0.65.',
+        });
+      }
+      if (!isFiniteNum(env.godRays.decay) || env.godRays.decay <= 0 || env.godRays.decay >= 1) {
+        issues.push({
+          path: `${path}.godRays.decay`,
+          severity: 'error',
+          message: 'environment.godRays.decay must be in (0, 1).',
+          suggestion: 'Set "decay": 0.94.',
+        });
+      }
+      if (!isFiniteNum(env.godRays.density) || env.godRays.density <= 0) {
+        issues.push({
+          path: `${path}.godRays.density`,
+          severity: 'error',
+          message: 'environment.godRays.density must be > 0.',
+          suggestion: 'Set "density": 0.85.',
+        });
+      }
+    }
+  }
+  if (env.reflections !== undefined) {
+    if (!isRecord(env.reflections)) {
+      issues.push({
+        path: `${path}.reflections`,
+        severity: 'error',
+        message: 'environment.reflections must be an object.',
+        suggestion: 'Set "reflections": { "enabled": true, "planeY": -110, "intensity": 0.45 }.',
+      });
+    } else {
+      if (typeof env.reflections.enabled !== 'boolean') {
+        issues.push({
+          path: `${path}.reflections.enabled`,
+          severity: 'error',
+          message: 'environment.reflections.enabled must be a boolean.',
+          suggestion: 'Set "enabled": true.',
+        });
+      }
+      if (!isFiniteNum(env.reflections.intensity) || env.reflections.intensity < 0 || env.reflections.intensity > 1) {
+        issues.push({
+          path: `${path}.reflections.intensity`,
+          severity: 'error',
+          message: 'environment.reflections.intensity must be between 0 and 1.',
+          suggestion: 'Set "intensity": 0.45.',
+        });
+      }
+    }
+  }
+  if (env.postProcess !== undefined) {
+    if (!isRecord(env.postProcess)) {
+      issues.push({
+        path: `${path}.postProcess`,
+        severity: 'error',
+        message: 'environment.postProcess must be an object.',
+        suggestion: 'Set "postProcess": { "toneMapping": "aces", "exposure": 1.1 }.',
+      });
+    } else {
+      const pp = env.postProcess;
+      if (
+        pp.toneMapping !== undefined &&
+        !['none', 'aces', 'reinhard'].includes(String(pp.toneMapping))
+      ) {
+        issues.push({
+          path: `${path}.postProcess.toneMapping`,
+          severity: 'error',
+          message: `Invalid toneMapping "${String(pp.toneMapping)}".`,
+          suggestion: 'Use "none", "aces", or "reinhard".',
+        });
+      }
+      if (pp.colorGrade !== undefined && isRecord(pp.colorGrade)) {
+        for (const k of ['shadowsRgb', 'midtonesRgb', 'highlightsRgb'] as const) {
+          if (pp.colorGrade[k] !== undefined && !isVec3(pp.colorGrade[k])) {
+            issues.push({
+              path: `${path}.postProcess.colorGrade.${k}`,
+              severity: 'error',
+              message: `${k} must be a [r, g, b] 3-number multiplier tuple.`,
+              suggestion: 'Set e.g. [1, 1, 1].',
+            });
+          }
+        }
+      }
+    }
+  }
 }
 
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
+function validateMaterial(mat: unknown, path: string, issues: ValidationIssue[]): void {
+  if (!isRecord(mat)) {
+    issues.push({
+      path,
+      severity: 'error',
+      message: '3D layer requires a material definition.',
+      suggestion: 'Add "material": { "color": "#E2E4E9", "metalness": 0.85, "roughness": 0.2 }.',
+    });
+    return;
+  }
+  if (mat.shadingModel !== undefined && !VALID_SHADING_MODELS.has(String(mat.shadingModel))) {
+    issues.push({
+      path: `${path}.shadingModel`,
+      severity: 'error',
+      message: `Unsupported shadingModel "${String(mat.shadingModel)}".`,
+      suggestion: 'Use "pbr", "cel", "unlit", "glass", or "water".',
+    });
+  }
+  if (mat.celBands !== undefined && (!isFiniteNum(mat.celBands) || mat.celBands < 2 || mat.celBands > 8)) {
+    issues.push({
+      path: `${path}.celBands`,
+      severity: 'error',
+      message: 'material.celBands must be between 2 and 8.',
+      suggestion: 'Set "celBands": 3.',
+    });
+  }
+  if (mat.ior !== undefined && (!isFiniteNum(mat.ior) || mat.ior < 1 || mat.ior > 3)) {
+    issues.push({
+      path: `${path}.ior`,
+      severity: 'error',
+      message: 'material.ior must be between 1.0 and 3.0.',
+      suggestion: 'Set "ior": 1.45.',
+    });
+  }
+  if (mat.proceduralTexture !== undefined) {
+    const pt = mat.proceduralTexture;
+    if (!isRecord(pt)) {
+      issues.push({
+        path: `${path}.proceduralTexture`,
+        severity: 'error',
+        message: 'material.proceduralTexture must be an object.',
+        suggestion: 'Set { "type": "perlin", "scale": 0.04, "colorA": "#2B303B", "colorB": "#6E7787", "seed": 11 }.',
+      });
+    } else {
+      if (!VALID_PROCEDURAL_TEXTURES.has(String(pt.type))) {
+        issues.push({
+          path: `${path}.proceduralTexture.type`,
+          severity: 'error',
+          message: `Unsupported proceduralTexture.type "${String(pt.type)}".`,
+          suggestion: `Use one of: ${Array.from(VALID_PROCEDURAL_TEXTURES).join(', ')}.`,
+        });
+      }
+      if (!isFiniteNum(pt.scale) || pt.scale <= 0) {
+        issues.push({
+          path: `${path}.proceduralTexture.scale`,
+          severity: 'error',
+          message: 'proceduralTexture.scale must be > 0.',
+          suggestion: 'Set "scale": 0.05.',
+        });
+      }
+      if (!isHexColor(pt.colorA) || !isHexColor(pt.colorB)) {
+        issues.push({
+          path: `${path}.proceduralTexture.colorA`,
+          severity: 'error',
+          message: 'proceduralTexture.colorA and colorB must be hex color strings.',
+          suggestion: 'Set "colorA": "#1E242D", "colorB": "#9AA4B5".',
+        });
+      }
+    }
+  }
 }
 
-function isFiniteNum(value: unknown): value is number {
-  return typeof value === 'number' && Number.isFinite(value);
-}
-
-function isVec3(value: unknown): value is [number, number, number] {
-  return (
-    Array.isArray(value) &&
-    value.length === 3 &&
-    isFiniteNum(value[0]) &&
-    isFiniteNum(value[1]) &&
-    isFiniteNum(value[2])
-  );
+function validateSkeleton(skel: unknown, path: string, issues: ValidationIssue[]): void {
+  if (skel === undefined) return;
+  if (!isRecord(skel) || !Array.isArray(skel.bones) || skel.bones.length === 0) {
+    issues.push({
+      path,
+      severity: 'error',
+      message: 'skeleton must define a non-empty bones array.',
+      suggestion: 'Provide "skeleton": { "bones": [{ "id": "root", "position": [0, 0, 0], "length": 60 }] }.',
+    });
+    return;
+  }
+  const boneIds = new Set<string>();
+  skel.bones.forEach((b, bIdx) => {
+    const bPath = `${path}.bones[${bIdx}]`;
+    if (!isRecord(b) || typeof b.id !== 'string' || !b.id.trim()) {
+      issues.push({
+        path: `${bPath}.id`,
+        severity: 'error',
+        message: 'Skeleton bone requires a non-empty id.',
+        suggestion: 'Set "id": "upper-arm".',
+      });
+      return;
+    }
+    boneIds.add(b.id);
+    if (!isVec3(b.position)) {
+      issues.push({
+        path: `${bPath}.position`,
+        severity: 'error',
+        message: 'Bone position must be a [x, y, z] tuple.',
+        suggestion: 'Set "position": [0, 0, 0].',
+      });
+    }
+    if (!isFiniteNum(b.length) || b.length <= 0) {
+      issues.push({
+        path: `${bPath}.length`,
+        severity: 'error',
+        message: 'Bone length must be > 0.',
+        suggestion: 'Set "length": 45.',
+      });
+    }
+  });
+  skel.bones.forEach((b, bIdx) => {
+    if (isRecord(b) && typeof b.parentId === 'string' && b.parentId.trim() && !boneIds.has(b.parentId)) {
+      issues.push({
+        path: `${path}.bones[${bIdx}].parentId`,
+        severity: 'error',
+        message: `Bone parentId "${b.parentId}" does not exist in skeleton.bones.`,
+        suggestion: 'Reference an existing bone id inside the same skeleton.',
+      });
+    }
+  });
+  if (Array.isArray(skel.ikTargets)) {
+    skel.ikTargets.forEach((ik, iIdx) => {
+      const iPath = `${path}.ikTargets[${iIdx}]`;
+      if (!isRecord(ik)) {
+        issues.push({
+          path: iPath,
+          severity: 'error',
+          message: 'IK target must be an object.',
+          suggestion: 'Set { endBoneId, chainLength, targetPosition }.',
+        });
+        return;
+      }
+      if (typeof ik.endBoneId !== 'string' || !boneIds.has(ik.endBoneId)) {
+        issues.push({
+          path: `${iPath}.endBoneId`,
+          severity: 'error',
+          message: `IK endBoneId "${String(ik.endBoneId)}" does not match any bone in skeleton.bones.`,
+          suggestion: 'Specify the distal bone id for the IK chain.',
+        });
+      }
+      if (!isFiniteNum(ik.chainLength) || ik.chainLength < 2) {
+        issues.push({
+          path: `${iPath}.chainLength`,
+          severity: 'error',
+          message: 'IK chainLength must be >= 2.',
+          suggestion: 'Set "chainLength": 2 for two-bone IK.',
+        });
+      }
+      if (!isVec3(ik.targetPosition)) {
+        issues.push({
+          path: `${iPath}.targetPosition`,
+          severity: 'error',
+          message: 'IK targetPosition must be a [x, y, z] tuple.',
+          suggestion: 'Set "targetPosition": [80, 40, 0].',
+        });
+      }
+    });
+  }
 }
 
 function validateEasing(
@@ -345,6 +653,30 @@ function validateKeyframes(
           severity: 'error',
           message: 'Keyframe opacity must be between 0 and 1.',
           suggestion: 'Clamp opacity to [0, 1].',
+        });
+      }
+      if (p.trimStart !== undefined && (!isFiniteNum(p.trimStart) || p.trimStart < 0 || p.trimStart > 1)) {
+        issues.push({
+          path: `${kfPath}.properties.trimStart`,
+          severity: 'error',
+          message: 'Keyframe trimStart must be between 0 and 1.',
+          suggestion: 'Clamp trimStart to [0, 1].',
+        });
+      }
+      if (p.trimEnd !== undefined && (!isFiniteNum(p.trimEnd) || p.trimEnd < 0 || p.trimEnd > 1)) {
+        issues.push({
+          path: `${kfPath}.properties.trimEnd`,
+          severity: 'error',
+          message: 'Keyframe trimEnd must be between 0 and 1.',
+          suggestion: 'Clamp trimEnd to [0, 1].',
+        });
+      }
+      if (p.morphProgress !== undefined && (!isFiniteNum(p.morphProgress) || p.morphProgress < 0 || p.morphProgress > 1)) {
+        issues.push({
+          path: `${kfPath}.properties.morphProgress`,
+          severity: 'error',
+          message: 'Keyframe morphProgress must be between 0 and 1.',
+          suggestion: 'Clamp morphProgress to [0, 1].',
         });
       }
     }
@@ -591,6 +923,30 @@ export function validateKinetaProject(input: unknown): ValidationResult {
                 suggestion: 'Set "bpm": 120.',
               });
             }
+            if (track.fadeInSec !== undefined && (!isFiniteNum(track.fadeInSec) || track.fadeInSec < 0)) {
+              issues.push({
+                path: `${tPath}.fadeInSec`,
+                severity: 'error',
+                message: 'Audio track fadeInSec must be >= 0.',
+                suggestion: 'Set "fadeInSec": 0.5.',
+              });
+            }
+            if (track.fadeOutSec !== undefined && (!isFiniteNum(track.fadeOutSec) || track.fadeOutSec < 0)) {
+              issues.push({
+                path: `${tPath}.fadeOutSec`,
+                severity: 'error',
+                message: 'Audio track fadeOutSec must be >= 0.',
+                suggestion: 'Set "fadeOutSec": 0.8.',
+              });
+            }
+            if (track.reverb !== undefined && (!isFiniteNum(track.reverb) || track.reverb < 0 || track.reverb > 1)) {
+              issues.push({
+                path: `${tPath}.reverb`,
+                severity: 'error',
+                message: 'Audio track reverb must be between 0 and 1.',
+                suggestion: 'Set "reverb": 0.25.',
+              });
+            }
           }
         });
       }
@@ -657,12 +1013,12 @@ export function validateKinetaProject(input: unknown): ValidationResult {
         });
         return;
       }
-      if (!['ambient', 'directional', 'point'].includes(String(light.type))) {
+      if (!VALID_LIGHT_TYPES.has(String(light.type))) {
         issues.push({
           path: `${lPath}.type`,
           severity: 'error',
           message: `Invalid light type "${String(light.type)}".`,
-          suggestion: 'Use "ambient", "directional", or "point".',
+          suggestion: 'Use "ambient", "directional", "point", "spot", or "hemisphere".',
         });
       }
       if (!isFiniteNum(light.intensity) || light.intensity < 0) {
@@ -671,6 +1027,14 @@ export function validateKinetaProject(input: unknown): ValidationResult {
           severity: 'error',
           message: 'Light intensity must be >= 0.',
           suggestion: 'Set intensity between 0.2 and 2.5.',
+        });
+      }
+      if (light.type === 'spot' && light.spotAngleDeg !== undefined && (!isFiniteNum(light.spotAngleDeg) || light.spotAngleDeg <= 0 || light.spotAngleDeg >= 180)) {
+        issues.push({
+          path: `${lPath}.spotAngleDeg`,
+          severity: 'error',
+          message: 'Spot light spotAngleDeg must be in (0, 180).',
+          suggestion: 'Set "spotAngleDeg": 35.',
         });
       }
     });
@@ -715,6 +1079,41 @@ export function validateKinetaProject(input: unknown): ValidationResult {
       if (scene.camera !== undefined) {
         validateCamera(scene.camera, `${sPath}.camera`, issues);
       }
+      if (scene.timeRemap !== undefined) {
+        if (!isRecord(scene.timeRemap)) {
+          issues.push({
+            path: `${sPath}.timeRemap`,
+            severity: 'error',
+            message: 'scene.timeRemap must be an object.',
+            suggestion: 'Set "timeRemap": { "freezeFrames": [{ "timeSec": 2.0, "durationSec": 0.25 }] }.',
+          });
+        } else {
+          if (Array.isArray(scene.timeRemap.freezeFrames)) {
+            scene.timeRemap.freezeFrames.forEach((ff, ffIdx) => {
+              if (!isRecord(ff) || !isFiniteNum(ff.timeSec) || ff.timeSec < 0 || !isFiniteNum(ff.durationSec) || ff.durationSec <= 0) {
+                issues.push({
+                  path: `${sPath}.timeRemap.freezeFrames[${ffIdx}]`,
+                  severity: 'error',
+                  message: 'Each freezeFrame requires timeSec >= 0 and durationSec > 0.',
+                  suggestion: 'Set { "timeSec": 2.0, "durationSec": 0.25 }.',
+                });
+              }
+            });
+          }
+          if (Array.isArray(scene.timeRemap.speedCurve)) {
+            scene.timeRemap.speedCurve.forEach((pt, scIdx) => {
+              if (!isRecord(pt) || !isFiniteNum(pt.timeSec) || pt.timeSec < 0 || !isFiniteNum(pt.speed) || pt.speed < 0) {
+                issues.push({
+                  path: `${sPath}.timeRemap.speedCurve[${scIdx}]`,
+                  severity: 'error',
+                  message: 'Each speedCurve point requires timeSec >= 0 and speed >= 0.',
+                  suggestion: 'Set { "timeSec": 1.0, "speed": 0.5 }.',
+                });
+              }
+            });
+          }
+        }
+      }
       if (!Array.isArray(scene.layers)) {
         issues.push({
           path: `${sPath}.layers`,
@@ -727,6 +1126,8 @@ export function validateKinetaProject(input: unknown): ValidationResult {
 
       const seenIds = new Set<string>();
       const parentById = new Map<string, { parentId: string; path: string }>();
+      const maskRefs: Array<{ layerId: string; targetLayerId: string; path: string }> = [];
+
       scene.layers.forEach((layer, lIdx) => {
         const lPath = `${sPath}.layers[${lIdx}]`;
         if (!isRecord(layer)) {
@@ -774,14 +1175,35 @@ export function validateKinetaProject(input: unknown): ValidationResult {
               parentById.set(layer.id, { parentId: layer.parentId, path: `${lPath}.parentId` });
             }
           }
+          if (layer.mask !== undefined) {
+            if (
+              !isRecord(layer.mask) ||
+              typeof layer.mask.targetLayerId !== 'string' ||
+              !layer.mask.targetLayerId.trim() ||
+              !VALID_MASK_MODES.has(String(layer.mask.mode))
+            ) {
+              issues.push({
+                path: `${lPath}.mask`,
+                severity: 'error',
+                message: 'Layer mask requires valid targetLayerId and mode ("alpha", "alphaInverted", or "luma").',
+                suggestion: 'Set "mask": { "targetLayerId": "mask-shape", "mode": "alpha" }.',
+              });
+            } else {
+              maskRefs.push({
+                layerId: layer.id,
+                targetLayerId: layer.mask.targetLayerId,
+                path: `${lPath}.mask.targetLayerId`,
+              });
+            }
+          }
         }
 
-        if (!['2d', '2.5d', '2.7d', '3d', 'particles'].includes(String(layer.kind))) {
+        if (!['2d', '2.5d', '2.7d', '3d', 'particles', 'volume'].includes(String(layer.kind))) {
           issues.push({
             path: `${lPath}.kind`,
             severity: 'error',
             message: `Invalid layer kind "${String(layer.kind)}".`,
-            suggestion: 'Set kind to "2d", "2.5d", "2.7d", "3d", or "particles".',
+            suggestion: 'Set kind to "2d", "2.5d", "2.7d", "3d", "particles", or "volume".',
           });
         }
 
@@ -881,11 +1303,13 @@ export function validateKinetaProject(input: unknown): ValidationResult {
                 suggestion: `Use one of: ${Array.from(VALID_EXPRESSIONS).join(', ')}.`,
               });
             }
+          } else if (layer.skeleton !== undefined) {
+            validateSkeleton(layer.skeleton, `${lPath}.skeleton`, issues);
           } else if (!isRecord(layer.sprite)) {
             issues.push({
               path: lPath,
               severity: 'error',
-              message: '2.7D layer must define either a "rig" or a "sprite" configuration.',
+              message: '2.7D layer must define a "rig", "skeleton", or "sprite" configuration.',
               suggestion: 'Add "rig": { "type": "stickman", "pose": "wave", "expression": "happy" }.',
             });
           }
@@ -940,6 +1364,61 @@ export function validateKinetaProject(input: unknown): ValidationResult {
                 });
               }
             }
+            if (Array.isArray(layer.uvs)) {
+              const badUv = layer.uvs.findIndex((uv) => !isVec2(uv));
+              if (badUv >= 0) {
+                issues.push({
+                  path: `${lPath}.uvs[${badUv}]`,
+                  severity: 'error',
+                  message: 'Every UV coordinate must be a finite [u, v] pair.',
+                  suggestion: 'Provide 2 numbers per UV coordinate.',
+                });
+              }
+            }
+          } else if (mt === 'cloth') {
+            if (!isRecord(layer.cloth)) {
+              issues.push({
+                path: `${lPath}.cloth`,
+                severity: 'error',
+                message: 'meshType "cloth" requires a "cloth" configuration object.',
+                suggestion: 'Add "cloth": { "rows": 10, "cols": 12, "spacing": 14, "pinIndices": [0, 11], "stiffness": 0.9, "wind": [80, 0, 20], "turbulence": 35, "damping": 0.985, "seed": 7 }.',
+              });
+            } else {
+              if (!isFiniteNum(layer.cloth.rows) || layer.cloth.rows < 2 || !isFiniteNum(layer.cloth.cols) || layer.cloth.cols < 2) {
+                issues.push({
+                  path: `${lPath}.cloth.rows`,
+                  severity: 'error',
+                  message: 'cloth.rows and cloth.cols must both be >= 2.',
+                  suggestion: 'Set rows: 10, cols: 12.',
+                });
+              }
+            }
+          } else if (mt === 'instanced') {
+            if (!isRecord(layer.instanced)) {
+              issues.push({
+                path: `${lPath}.instanced`,
+                severity: 'error',
+                message: 'meshType "instanced" requires an "instanced" scatter configuration object.',
+                suggestion: 'Add "instanced": { "baseMesh": "cone", "count": 500, "areaSize": [900, 0, 900], "seed": 19 }.',
+              });
+            } else {
+              if (!isFiniteNum(layer.instanced.count) || layer.instanced.count < 1 || layer.instanced.count > 50000) {
+                issues.push({
+                  path: `${lPath}.instanced.count`,
+                  severity: 'error',
+                  message: 'instanced.count must be between 1 and 50000.',
+                  suggestion: 'Set "count": 500.',
+                });
+              }
+              if (!isVec3(layer.instanced.areaSize)) {
+                issues.push({
+                  path: `${lPath}.instanced.areaSize`,
+                  severity: 'error',
+                  message: 'instanced.areaSize must be a [x, y, z] tuple.',
+                  suggestion: 'Set "areaSize": [800, 0, 800].',
+                });
+              }
+            }
           } else if (mt === 'gltf') {
             const hasEmbedded =
               Array.isArray(layer.vertices) &&
@@ -950,27 +1429,28 @@ export function validateKinetaProject(input: unknown): ValidationResult {
               issues.push({
                 path: `${lPath}.meshType`,
                 severity: 'error',
-                message: 'meshType "gltf" requires either a valid gltfUrl or embedded custom vertices/indices.',
-                suggestion: 'Provide "vertices" and "indices" with meshType "customMesh", or set "gltfUrl".',
-              });
-            } else if (!hasEmbedded) {
-              issues.push({
-                path: `${lPath}.gltfUrl`,
-                severity: 'warning',
-                message: `External glTF "${String(layer.gltfUrl)}" has no embedded vertices/indices; headless/CPU fallback cannot fetch external meshes offline.`,
-                suggestion: 'Embed geometry using meshType "customMesh" with vertices/indices for 100% offline determinism.',
+                message: 'meshType "gltf" requires either a valid gltfUrl (file path or data: URI) or embedded vertices/indices.',
+                suggestion: 'Provide "gltfUrl" (e.g. ".glb" / "data:model/gltf-binary;base64,...") or embedded vertices/indices.',
               });
             }
           }
 
-          if (!isRecord(layer.material)) {
-            issues.push({
-              path: `${lPath}.material`,
-              severity: 'error',
-              message: '3D layer requires a material definition.',
-              suggestion: 'Add "material": { "color": "#E2E4E9", "metalness": 0.85, "roughness": 0.2 }.',
-            });
+          if (layer.skeleton !== undefined) {
+            validateSkeleton(layer.skeleton, `${lPath}.skeleton`, issues);
           }
+
+          if (layer.fracture !== undefined) {
+            if (!isRecord(layer.fracture) || !isFiniteNum(layer.fracture.triggerTimeSec) || !isFiniteNum(layer.fracture.shards) || layer.fracture.shards < 2) {
+              issues.push({
+                path: `${lPath}.fracture`,
+                severity: 'error',
+                message: 'fracture requires triggerTimeSec (>= 0) and shards (>= 2).',
+                suggestion: 'Set "fracture": { "triggerTimeSec": 2.0, "shards": 14, "impulseStrength": 240, "seed": 42 }.',
+              });
+            }
+          }
+
+          validateMaterial(layer.material, `${lPath}.material`, issues);
         }
 
         if (layer.kind === 'particles') {
@@ -1016,8 +1496,46 @@ export function validateKinetaProject(input: unknown): ValidationResult {
           }
         }
 
+        if (layer.kind === 'volume') {
+          if (!VALID_VOLUME_PRESETS.has(String(layer.preset))) {
+            issues.push({
+              path: `${lPath}.preset`,
+              severity: 'error',
+              message: `Unsupported volume preset "${String(layer.preset)}".`,
+              suggestion: `Use one of: ${Array.from(VALID_VOLUME_PRESETS).join(', ')}.`,
+            });
+          }
+          if (layer.gridSize !== undefined && (!isFiniteNum(layer.gridSize) || layer.gridSize < 8 || layer.gridSize > 128)) {
+            issues.push({
+              path: `${lPath}.gridSize`,
+              severity: 'error',
+              message: 'volume.gridSize must be between 8 and 128.',
+              suggestion: 'Set "gridSize": 48.',
+            });
+          }
+          if (!isFiniteNum(layer.seed)) {
+            issues.push({
+              path: `${lPath}.seed`,
+              severity: 'error',
+              message: 'Volume layer requires an integer seed.',
+              suggestion: 'Set "seed": 101.',
+            });
+          }
+        }
+
         validateKeyframes(layer.keyframes, `${lPath}.keyframes`, issues);
       });
+
+      for (const ref of maskRefs) {
+        if (!seenIds.has(ref.targetLayerId)) {
+          issues.push({
+            path: ref.path,
+            severity: 'error',
+            message: `Mask targetLayerId "${ref.targetLayerId}" referenced by "${ref.layerId}" does not exist in scene.`,
+            suggestion: 'Reference an existing layer id inside the same scene.',
+          });
+        }
+      }
 
       // Validate parentId existence & cycle-free DAG after all scene layers are indexed
       for (const [childId, info] of parentById.entries()) {

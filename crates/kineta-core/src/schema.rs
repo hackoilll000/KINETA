@@ -33,6 +33,18 @@ pub struct KeyframeProperties {
     pub scale: Option<Vec3>,
     pub opacity: Option<f64>,
     pub blur: Option<f64>,
+    #[serde(rename = "emissiveIntensity")]
+    pub emissive_intensity: Option<f64>,
+    #[serde(rename = "textReveal")]
+    pub text_reveal: Option<f64>,
+    #[serde(rename = "trimStart")]
+    pub trim_start: Option<f64>,
+    #[serde(rename = "trimEnd")]
+    pub trim_end: Option<f64>,
+    #[serde(rename = "trimOffset")]
+    pub trim_offset: Option<f64>,
+    #[serde(rename = "morphProgress")]
+    pub morph_progress: Option<f64>,
     pub fov: Option<f64>,
     #[serde(rename = "focalDistance")]
     pub focal_distance: Option<f64>,
@@ -106,8 +118,37 @@ pub struct LightRig {
     #[serde(rename = "type")]
     pub kind: String,
     pub color: String,
+    #[serde(rename = "groundColor")]
+    pub ground_color: Option<String>,
     pub intensity: f64,
     pub position: Option<Vec3>,
+    pub direction: Option<Vec3>,
+    #[serde(rename = "castShadow")]
+    pub cast_shadow: Option<bool>,
+    #[serde(rename = "spotAngleDeg")]
+    pub spot_angle_deg: Option<f64>,
+    #[serde(rename = "spotPenumbra")]
+    pub spot_penumbra: Option<f64>,
+    #[serde(rename = "shadowBias")]
+    pub shadow_bias: Option<f64>,
+    #[serde(rename = "shadowMapSize")]
+    pub shadow_map_size: Option<u32>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct ProceduralTextureConfig {
+    #[serde(rename = "type")]
+    pub tex_type: String,
+    pub scale: f64,
+    pub octaves: Option<u32>,
+    #[serde(rename = "colorA")]
+    pub color_a: String,
+    #[serde(rename = "colorB")]
+    pub color_b: String,
+    #[serde(rename = "bumpStrength")]
+    pub bump_strength: Option<f64>,
+    pub speed: Option<f64>,
+    pub seed: i64,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -115,20 +156,51 @@ pub struct Material3D {
     pub color: String,
     pub metalness: f64,
     pub roughness: f64,
+    pub emissive: Option<String>,
     #[serde(rename = "emissiveIntensity")]
     pub emissive_intensity: Option<f64>,
     #[serde(default)]
     pub wireframe: bool,
     #[serde(rename = "wireframeColor")]
     pub wireframe_color: Option<String>,
+    #[serde(rename = "shadingModel")]
+    pub shading_model: Option<String>,
+    #[serde(rename = "celBands")]
+    pub cel_bands: Option<u32>,
+    #[serde(rename = "outlineWidth")]
+    pub outline_width: Option<f64>,
+    #[serde(rename = "outlineColor")]
+    pub outline_color: Option<String>,
+    #[serde(rename = "rimColor")]
+    pub rim_color: Option<String>,
+    #[serde(rename = "rimPower")]
+    pub rim_power: Option<f64>,
+    #[serde(rename = "rimIntensity")]
+    pub rim_intensity: Option<f64>,
+    #[serde(rename = "subsurfaceColor")]
+    pub subsurface_color: Option<String>,
+    #[serde(rename = "subsurfaceIntensity")]
+    pub subsurface_intensity: Option<f64>,
+    pub ior: Option<f64>,
+    pub transmission: Option<f64>,
+    #[serde(rename = "proceduralTexture")]
+    pub procedural_texture: Option<ProceduralTextureConfig>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct Text2DConfig {
     pub content: String,
+    #[serde(rename = "fontFamily")]
+    pub font_family: Option<String>,
+    #[serde(rename = "fontPath")]
+    pub font_path: Option<String>,
     #[serde(rename = "fontSize")]
     pub font_size: f64,
     pub color: String,
+    #[serde(rename = "strokeColor")]
+    pub stroke_color: Option<String>,
+    #[serde(rename = "strokeWidth")]
+    pub stroke_width: Option<f64>,
     pub align: Option<String>,
 }
 
@@ -136,10 +208,28 @@ pub struct Text2DConfig {
 pub struct Vector2DConfig {
     pub shape: String,
     pub radius: Option<f64>,
+    #[serde(rename = "innerRadius")]
+    pub inner_radius: Option<f64>,
+    pub sides: Option<u32>,
+    pub points: Option<Vec<[f64; 2]>>,
+    #[serde(rename = "svgPath")]
+    pub svg_path: Option<String>,
+    #[serde(rename = "morphToSvgPath")]
+    pub morph_to_svg_path: Option<String>,
+    #[serde(rename = "morphProgress")]
+    pub morph_progress: Option<f64>,
+    #[serde(rename = "trimStart")]
+    pub trim_start: Option<f64>,
+    #[serde(rename = "trimEnd")]
+    pub trim_end: Option<f64>,
+    #[serde(rename = "trimOffset")]
+    pub trim_offset: Option<f64>,
     pub width: Option<f64>,
     pub height: Option<f64>,
     pub fill: Option<String>,
     pub stroke: Option<String>,
+    #[serde(rename = "strokeWidth")]
+    pub stroke_width: Option<f64>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -184,6 +274,90 @@ pub struct Sprite27DConfig {
     pub label: Option<String>,
     #[serde(rename = "badgeColor")]
     pub badge_color: Option<String>,
+    #[serde(rename = "svgPath")]
+    pub svg_path: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct SkeletonBoneConfig {
+    pub id: String,
+    #[serde(rename = "parentId")]
+    pub parent_id: Option<String>,
+    pub position: Vec3,
+    pub rotation: Option<Vec3>,
+    pub length: f64,
+    pub radius: Option<f64>,
+    pub color: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct IkTargetConfig {
+    #[serde(rename = "endBoneId")]
+    pub end_bone_id: String,
+    #[serde(rename = "chainLength")]
+    pub chain_length: usize,
+    #[serde(rename = "targetPosition")]
+    pub target_position: Vec3,
+    #[serde(rename = "poleVector")]
+    pub pole_vector: Option<Vec3>,
+    pub solver: Option<String>,
+    pub keyframes: Option<Vec<LayerKeyframe>>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct SkeletonConfig {
+    pub bones: Vec<SkeletonBoneConfig>,
+    #[serde(rename = "ikTargets")]
+    pub ik_targets: Option<Vec<IkTargetConfig>>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct ClothConfig {
+    pub rows: usize,
+    pub cols: usize,
+    pub spacing: f64,
+    #[serde(rename = "pinIndices")]
+    pub pin_indices: Vec<usize>,
+    pub stiffness: f64,
+    pub wind: Vec3,
+    pub turbulence: f64,
+    pub damping: f64,
+    pub seed: u32,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct FractureConfig {
+    #[serde(rename = "triggerTimeSec")]
+    pub trigger_time_sec: f64,
+    pub shards: usize,
+    #[serde(rename = "impulseStrength")]
+    pub impulse_strength: f64,
+    pub seed: u32,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct InstancedScatterConfig {
+    #[serde(rename = "baseMesh")]
+    pub base_mesh: String,
+    pub count: usize,
+    #[serde(rename = "areaSize")]
+    pub area_size: Vec3,
+    #[serde(rename = "scaleRange")]
+    pub scale_range: Option<[f64; 2]>,
+    #[serde(rename = "rotationJitterDeg")]
+    pub rotation_jitter_deg: Option<Vec3>,
+    #[serde(rename = "terrainLayerId")]
+    pub terrain_layer_id: Option<String>,
+    #[serde(rename = "windSway")]
+    pub wind_sway: Option<f64>,
+    pub seed: u32,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct LayerMaskConfig {
+    #[serde(rename = "targetLayerId")]
+    pub target_layer_id: String,
+    pub mode: String,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -272,13 +446,68 @@ pub struct BloomConfig {
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct GodRaysConfig {
+    pub enabled: bool,
+    pub intensity: f64,
+    pub decay: f64,
+    pub density: f64,
+    pub samples: Option<u32>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct ReflectionsConfig {
+    pub enabled: bool,
+    #[serde(rename = "planeY")]
+    pub plane_y: Option<f64>,
+    pub intensity: f64,
+    pub roughness: Option<f64>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, Default)]
+pub struct ColorGradeConfig {
+    #[serde(rename = "shadowsRgb")]
+    pub shadows_rgb: Option<Vec3>,
+    #[serde(rename = "midtonesRgb")]
+    pub midtones_rgb: Option<Vec3>,
+    #[serde(rename = "highlightsRgb")]
+    pub highlights_rgb: Option<Vec3>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, Default)]
+pub struct PostProcessConfig {
+    #[serde(rename = "toneMapping")]
+    pub tone_mapping: Option<String>,
+    pub exposure: Option<f64>,
+    pub contrast: Option<f64>,
+    pub saturation: Option<f64>,
+    #[serde(rename = "chromaticAberration")]
+    pub chromatic_aberration: Option<f64>,
+    pub vignette: Option<f64>,
+    #[serde(rename = "filmGrain")]
+    pub film_grain: Option<f64>,
+    #[serde(rename = "letterboxAspect")]
+    pub letterbox_aspect: Option<f64>,
+    #[serde(rename = "colorGrade")]
+    pub color_grade: Option<ColorGradeConfig>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct EnvironmentConfig {
     #[serde(rename = "skyTopColor")]
     pub sky_top_color: Option<String>,
     #[serde(rename = "skyBottomColor")]
     pub sky_bottom_color: Option<String>,
+    #[serde(rename = "sunDirection")]
+    pub sun_direction: Option<Vec3>,
+    #[serde(rename = "sunColor")]
+    pub sun_color: Option<String>,
     pub fog: Option<FogConfig>,
     pub bloom: Option<BloomConfig>,
+    #[serde(rename = "godRays")]
+    pub god_rays: Option<GodRaysConfig>,
+    pub reflections: Option<ReflectionsConfig>,
+    #[serde(rename = "postProcess")]
+    pub post_process: Option<PostProcessConfig>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -316,6 +545,42 @@ pub struct AudioTrack {
     pub start_sec: f64,
     pub volume: Option<f64>,
     pub bpm: Option<f64>,
+    #[serde(rename = "fadeInSec")]
+    pub fade_in_sec: Option<f64>,
+    #[serde(rename = "fadeOutSec")]
+    pub fade_out_sec: Option<f64>,
+    #[serde(rename = "trimStartSec")]
+    pub trim_start_sec: Option<f64>,
+    #[serde(rename = "trimEndSec")]
+    pub trim_end_sec: Option<f64>,
+    #[serde(rename = "duckUnderTrackId")]
+    pub duck_under_track_id: Option<String>,
+    #[serde(rename = "duckDb")]
+    pub duck_db: Option<f64>,
+    pub reverb: Option<f64>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct TimeRemapFreezeFrame {
+    #[serde(rename = "timeSec")]
+    pub time_sec: f64,
+    #[serde(rename = "durationSec")]
+    pub duration_sec: f64,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct TimeRemapSpeedPoint {
+    #[serde(rename = "timeSec")]
+    pub time_sec: f64,
+    pub speed: f64,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct TimeRemapConfig {
+    #[serde(rename = "freezeFrames")]
+    pub freeze_frames: Option<Vec<TimeRemapFreezeFrame>>,
+    #[serde(rename = "speedCurve")]
+    pub speed_curve: Option<Vec<TimeRemapSpeedPoint>>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -325,6 +590,7 @@ pub struct Layer {
     pub kind: String,
     #[serde(rename = "parentId")]
     pub parent_id: Option<String>,
+    pub mask: Option<LayerMaskConfig>,
     #[serde(rename = "startSec")]
     pub start_sec: f64,
     #[serde(rename = "endSec")]
@@ -339,6 +605,8 @@ pub struct Layer {
     pub chart: Option<Chart2DConfig>,
     #[serde(rename = "meshType")]
     pub mesh_type: Option<String>,
+    #[serde(rename = "gltfUrl")]
+    pub gltf_url: Option<String>,
     pub radius: Option<f64>,
     #[serde(rename = "radiusTop")]
     pub radius_top: Option<f64>,
@@ -356,9 +624,14 @@ pub struct Layer {
     pub height_noise: Option<HeightNoiseConfig>,
     pub vertices: Option<Vec<Vec3>>,
     pub indices: Option<Vec<usize>>,
+    pub uvs: Option<Vec<[f64; 2]>>,
     #[serde(rename = "vertexColors")]
     pub vertex_colors: Option<Vec<String>>,
     pub material: Option<Material3D>,
+    pub cloth: Option<ClothConfig>,
+    pub fracture: Option<FractureConfig>,
+    pub instanced: Option<InstancedScatterConfig>,
+    pub skeleton: Option<SkeletonConfig>,
     pub width: Option<f64>,
     pub height: Option<f64>,
     pub title: Option<String>,
@@ -377,6 +650,26 @@ pub struct Layer {
     pub rig: Option<StickmanRigConfig>,
     pub sprite: Option<Sprite27DConfig>,
     pub preset: Option<String>,
+    pub mode: Option<String>,
+    #[serde(rename = "gridSize")]
+    pub grid_size: Option<usize>,
+    #[serde(rename = "boundsSize")]
+    pub bounds_size: Option<Vec3>,
+    #[serde(rename = "nozzlePosition")]
+    pub nozzle_position: Option<Vec3>,
+    #[serde(rename = "nozzleRadius")]
+    pub nozzle_radius: Option<f64>,
+    pub velocity: Option<Vec3>,
+    pub buoyancy: Option<f64>,
+    pub vorticity: Option<f64>,
+    pub dissipation: Option<f64>,
+    pub temperature: Option<f64>,
+    #[serde(rename = "colorCore")]
+    pub color_core: Option<String>,
+    #[serde(rename = "colorMid")]
+    pub color_mid: Option<String>,
+    #[serde(rename = "colorSmoke")]
+    pub color_smoke: Option<String>,
     #[serde(rename = "emitterPosition")]
     pub emitter_position: Option<Vec3>,
     #[serde(rename = "emitRate")]
@@ -408,6 +701,8 @@ pub struct Scene {
     pub environment: Option<EnvironmentConfig>,
     pub camera: Option<CameraRig>,
     pub lights: Option<Vec<LightRig>>,
+    #[serde(rename = "timeRemap")]
+    pub time_remap: Option<TimeRemapConfig>,
     pub layers: Vec<Layer>,
 }
 
@@ -449,6 +744,15 @@ pub struct KinetaProject {
 }
 
 #[derive(Debug, Clone)]
+pub struct EvaluatedBoneState {
+    pub id: String,
+    pub world_head: Vec3,
+    pub world_tail: Vec3,
+    pub radius: f64,
+    pub color: String,
+}
+
+#[derive(Debug, Clone)]
 pub struct EvaluatedLayerState {
     pub id: String,
     pub kind: String,
@@ -458,6 +762,12 @@ pub struct EvaluatedLayerState {
     pub scale: Vec3,
     pub world_matrix: [f64; 16],
     pub opacity: f64,
+    pub trim_start: f64,
+    pub trim_end: f64,
+    pub trim_offset: f64,
+    pub morph_progress: f64,
+    pub emissive_override: Option<f64>,
+    pub evaluated_bones: Vec<EvaluatedBoneState>,
     pub camera_distance: f64,
     pub layer: Layer,
 }
@@ -475,14 +785,20 @@ pub struct EvaluatedCaptionLine {
 pub struct EvaluatedEnvironmentState {
     pub sky_top_color: String,
     pub sky_bottom_color: String,
+    pub sun_direction: Vec3,
+    pub sun_color: String,
     pub fog: FogConfig,
     pub bloom: BloomConfig,
+    pub god_rays: GodRaysConfig,
+    pub reflections: ReflectionsConfig,
+    pub post_process: PostProcessConfig,
 }
 
 #[derive(Debug, Clone)]
 pub struct EvaluatedFrameState {
     pub frame_index: u32,
     pub time_sec: f64,
+    pub remapped_time_sec: f64,
     pub width: u32,
     pub height: u32,
     pub background_color: String,
@@ -533,7 +849,7 @@ pub fn validate_project(project: &KinetaProject) -> Vec<String> {
             }
             if !matches!(
                 layer.kind.as_str(),
-                "2d" | "2.5d" | "2.7d" | "3d" | "particles"
+                "2d" | "2.5d" | "2.7d" | "3d" | "particles" | "volume"
             ) {
                 errors.push(format!(
                     "scenes[{}].layers[{}].kind: unsupported kind \"{}\"",
@@ -565,6 +881,8 @@ pub fn validate_project(project: &KinetaProject) -> Vec<String> {
                         | "cone"
                         | "capsule"
                         | "plane"
+                        | "cloth"
+                        | "instanced"
                         | "customMesh"
                         | "gltf"
                 ) {
@@ -1548,6 +1866,255 @@ fn extract_trs_from_mat4(m: &[f64; 16]) -> (Vec3, Vec3, Vec3) {
     )
 }
 
+fn remap_scene_time(scene: &Scene, wall_time_sec: f64) -> f64 {
+    let Some(tr) = scene.time_remap.as_ref() else {
+        return wall_time_sec;
+    };
+    let mut t = wall_time_sec;
+    if let Some(freezes) = tr.freeze_frames.as_ref() {
+        let mut sorted = freezes.clone();
+        sorted.sort_by(|a, b| a.time_sec.total_cmp(&b.time_sec));
+        let mut frozen_accum = 0.0;
+        for ff in sorted {
+            let trigger = ff.time_sec + frozen_accum;
+            if t >= trigger && t <= trigger + ff.duration_sec {
+                t = ff.time_sec;
+                frozen_accum = 0.0;
+                break;
+            } else if t > trigger + ff.duration_sec {
+                frozen_accum += ff.duration_sec;
+            }
+        }
+        t -= frozen_accum;
+    }
+    if let Some(curve) = tr.speed_curve.as_ref() {
+        if !curve.is_empty() {
+            let mut pts = curve.clone();
+            pts.sort_by(|a, b| a.time_sec.total_cmp(&b.time_sec));
+            let mut remapped = scene.start_sec;
+            let mut cursor = remapped;
+            let mut cur_speed = if pts[0].time_sec <= cursor { pts[0].speed } else { 1.0 };
+            for pt in pts {
+                if pt.time_sec <= cursor {
+                    cur_speed = pt.speed;
+                    continue;
+                }
+                if t <= pt.time_sec {
+                    remapped += (t - cursor).max(0.0) * cur_speed;
+                    cursor = t;
+                    break;
+                }
+                remapped += (pt.time_sec - cursor) * cur_speed;
+                cursor = pt.time_sec;
+                cur_speed = pt.speed;
+            }
+            if t > cursor {
+                remapped += (t - cursor) * cur_speed;
+            }
+            return remapped;
+        }
+    }
+    t
+}
+
+fn v3_sub(a: Vec3, b: Vec3) -> Vec3 {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+
+fn v3_add(a: Vec3, b: Vec3) -> Vec3 {
+    [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
+}
+
+fn v3_scale(v: Vec3, s: f64) -> Vec3 {
+    [v[0] * s, v[1] * s, v[2] * s]
+}
+
+fn v3_cross(a: Vec3, b: Vec3) -> Vec3 {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+
+fn v3_norm(v: Vec3) -> Vec3 {
+    let l = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+    let d = if l == 0.0 { 1.0 } else { l };
+    [v[0] / d, v[1] / d, v[2] / d]
+}
+
+fn rotate_deg_vec3(v: Vec3, rot_deg: Vec3) -> Vec3 {
+    let (sx, cx) = rot_deg[0].to_radians().sin_cos();
+    let (sy, cy) = rot_deg[1].to_radians().sin_cos();
+    let (sz, cz) = rot_deg[2].to_radians().sin_cos();
+    let y1 = v[1] * cx - v[2] * sx;
+    let z1 = v[1] * sx + v[2] * cx;
+    let x2 = v[0] * cy + z1 * sy;
+    let z2 = -v[0] * sy + z1 * cy;
+    [x2 * cz - y1 * sz, x2 * sz + y1 * cz, z2]
+}
+
+fn evaluate_skeleton_bones(
+    skel_opt: Option<&SkeletonConfig>,
+    local_time_sec: f64,
+) -> Vec<EvaluatedBoneState> {
+    let Some(skel) = skel_opt else {
+        return Vec::new();
+    };
+    let mut by_id: HashMap<&str, &SkeletonBoneConfig> = HashMap::new();
+    for b in &skel.bones {
+        by_id.insert(b.id.as_str(), b);
+    }
+    let mut heads: HashMap<String, Vec3> = HashMap::new();
+    let mut tails: HashMap<String, Vec3> = HashMap::new();
+
+    fn resolve_bone(
+        id: &str,
+        by_id: &HashMap<&str, &SkeletonBoneConfig>,
+        heads: &mut HashMap<String, Vec3>,
+        tails: &mut HashMap<String, Vec3>,
+        visiting: &mut HashSet<String>,
+    ) {
+        if heads.contains_key(id) || !visiting.insert(id.to_string()) {
+            return;
+        }
+        let Some(bone) = by_id.get(id).copied() else {
+            return;
+        };
+        let mut head = bone.position;
+        if let Some(pid) = bone.parent_id.as_deref() {
+            if by_id.contains_key(pid) {
+                resolve_bone(pid, by_id, heads, tails, visiting);
+                if let Some(pt) = tails.get(pid) {
+                    head = v3_add(*pt, bone.position);
+                }
+            }
+        }
+        let tail = v3_add(
+            head,
+            rotate_deg_vec3([0.0, bone.length, 0.0], bone.rotation.unwrap_or([0.0, 0.0, 0.0])),
+        );
+        heads.insert(id.to_string(), head);
+        tails.insert(id.to_string(), tail);
+        visiting.remove(id);
+    }
+
+    let mut visiting = HashSet::new();
+    for b in &skel.bones {
+        resolve_bone(&b.id, &by_id, &mut heads, &mut tails, &mut visiting);
+    }
+
+    if let Some(targets) = skel.ik_targets.as_ref() {
+        for ik in targets {
+            let mut chain: Vec<&SkeletonBoneConfig> = Vec::new();
+            let mut cur_id = Some(ik.end_bone_id.as_str());
+            while let Some(id) = cur_id {
+                if chain.len() >= ik.chain_length {
+                    break;
+                }
+                let Some(b) = by_id.get(id).copied() else {
+                    break;
+                };
+                chain.insert(0, b);
+                cur_id = b.parent_id.as_deref();
+            }
+            if chain.len() < 2 {
+                continue;
+            }
+            let target_pos = interpolate_vec3(
+                ik.keyframes.as_ref(),
+                local_time_sec,
+                ik.target_position,
+                |p| p.position,
+            );
+            let pole = ik.pole_vector.unwrap_or([0.0, 0.0, 1.0]);
+            if chain.len() == 2 && ik.solver.as_deref() != Some("fabrik") {
+                let root_pos = heads.get(&chain[0].id).copied().unwrap_or([0.0, 0.0, 0.0]);
+                let len1 = chain[0].length;
+                let len2 = chain[1].length;
+                let to_target = v3_sub(target_pos, root_pos);
+                let raw_dist =
+                    (to_target[0] * to_target[0] + to_target[1] * to_target[1] + to_target[2] * to_target[2])
+                        .sqrt();
+                let d = raw_dist
+                    .max((len1 - len2).abs() + 0.01)
+                    .min(len1 + len2 - 0.01);
+                let fwd = if raw_dist > 1e-5 {
+                    v3_scale(to_target, 1.0 / raw_dist)
+                } else {
+                    [0.0, 1.0, 0.0]
+                };
+                let pdot = pole[0] * fwd[0] + pole[1] * fwd[1] + pole[2] * fwd[2];
+                let proj = v3_sub(pole, v3_scale(fwd, pdot));
+                let plen = (proj[0] * proj[0] + proj[1] * proj[1] + proj[2] * proj[2]).sqrt();
+                let bend = if plen > 1e-4 {
+                    v3_scale(proj, 1.0 / plen)
+                } else {
+                    v3_norm(v3_cross(
+                        fwd,
+                        if fwd[1].abs() < 0.9 { [0.0, 1.0, 0.0] } else { [1.0, 0.0, 0.0] },
+                    ))
+                };
+                let cos_a = ((len1 * len1 + d * d - len2 * len2) / (2.0 * len1 * d).max(1e-6))
+                    .clamp(-1.0, 1.0);
+                let sin_a = (1.0 - cos_a * cos_a).max(0.0).sqrt();
+                let mid_pos = v3_add(
+                    root_pos,
+                    v3_add(v3_scale(fwd, len1 * cos_a), v3_scale(bend, len1 * sin_a)),
+                );
+                let end_pos = v3_add(root_pos, v3_scale(fwd, d));
+                heads.insert(chain[0].id.clone(), root_pos);
+                tails.insert(chain[0].id.clone(), mid_pos);
+                heads.insert(chain[1].id.clone(), mid_pos);
+                tails.insert(chain[1].id.clone(), end_pos);
+            } else {
+                let mut joints: Vec<Vec3> = vec![heads.get(&chain[0].id).copied().unwrap_or([0.0, 0.0, 0.0])];
+                let mut lens = Vec::new();
+                for b in &chain {
+                    joints.push(tails.get(&b.id).copied().unwrap_or([0.0, 0.0, 0.0]));
+                    lens.push(b.length);
+                }
+                let root_fixed = joints[0];
+                for _ in 0..12 {
+                    let last = joints.len() - 1;
+                    joints[last] = target_pos;
+                    for i in (0..last).rev() {
+                        let d = v3_norm(v3_sub(joints[i], joints[i + 1]));
+                        joints[i] = v3_add(joints[i + 1], v3_scale(d, lens[i]));
+                    }
+                    joints[0] = root_fixed;
+                    for i in 0..last {
+                        let d = v3_norm(v3_sub(joints[i + 1], joints[i]));
+                        joints[i + 1] = v3_add(joints[i], v3_scale(d, lens[i]));
+                    }
+                }
+                for (i, b) in chain.iter().enumerate() {
+                    heads.insert(b.id.clone(), joints[i]);
+                    tails.insert(b.id.clone(), joints[i + 1]);
+                }
+            }
+        }
+    }
+
+    skel.bones
+        .iter()
+        .map(|b| {
+            let head = heads.get(&b.id).copied().unwrap_or(b.position);
+            let tail = tails
+                .get(&b.id)
+                .copied()
+                .unwrap_or([head[0], head[1] + b.length, head[2]]);
+            EvaluatedBoneState {
+                id: b.id.clone(),
+                world_head: head,
+                world_tail: tail,
+                radius: b.radius.unwrap_or(8.0),
+                color: b.color.clone().unwrap_or_else(|| "#CBD5E1".to_string()),
+            }
+        })
+        .collect()
+}
+
 pub fn evaluate_frame(project: &KinetaProject, frame_index: u32) -> EvaluatedFrameState {
     let timeline = prebake_physics_timeline(project, frame_index + 1);
     let physics_map = timeline.get(frame_index as usize);
@@ -1560,12 +2127,13 @@ pub fn evaluate_frame_with_physics(
     prebaked_physics: Option<&HashMap<String, (Vec3, Vec3)>>,
 ) -> EvaluatedFrameState {
     let fps = project.canvas.fps.max(1.0);
-    let time_sec = (frame_index as f64) / fps;
+    let wall_time_sec = (frame_index as f64) / fps;
     let scene = project
         .scenes
         .iter()
-        .find(|s| time_sec >= s.start_sec && time_sec <= s.end_sec)
+        .find(|s| wall_time_sec >= s.start_sec && wall_time_sec <= s.end_sec)
         .unwrap_or(&project.scenes[0]);
+    let time_sec = remap_scene_time(scene, wall_time_sec);
 
     let background_color = scene
         .background_color
@@ -1579,6 +2147,12 @@ pub fn evaluate_frame_with_physics(
         sky_bottom_color: env_cfg
             .and_then(|e| e.sky_bottom_color.clone())
             .unwrap_or_else(|| background_color.clone()),
+        sun_direction: env_cfg
+            .and_then(|e| e.sun_direction)
+            .unwrap_or([0.45, 0.72, 0.52]),
+        sun_color: env_cfg
+            .and_then(|e| e.sun_color.clone())
+            .unwrap_or_else(|| "#FFF2D6".to_string()),
         fog: env_cfg.and_then(|e| e.fog.clone()).unwrap_or(FogConfig {
             enabled: false,
             color: background_color.clone(),
@@ -1592,6 +2166,26 @@ pub fn evaluate_frame_with_physics(
                 threshold: 0.72,
                 intensity: 0.45,
             }),
+        god_rays: env_cfg
+            .and_then(|e| e.god_rays.clone())
+            .unwrap_or(GodRaysConfig {
+                enabled: false,
+                intensity: 0.55,
+                decay: 0.94,
+                density: 0.85,
+                samples: Some(24),
+            }),
+        reflections: env_cfg
+            .and_then(|e| e.reflections.clone())
+            .unwrap_or(ReflectionsConfig {
+                enabled: false,
+                plane_y: Some(-120.0),
+                intensity: 0.4,
+                roughness: Some(0.15),
+            }),
+        post_process: env_cfg
+            .and_then(|e| e.post_process.clone())
+            .unwrap_or_default(),
     };
 
     let empty_phys = HashMap::new();
@@ -1605,6 +2199,12 @@ pub fn evaluate_frame_with_physics(
         local_scale: Vec3,
         local_mat: [f64; 16],
         opacity: f64,
+        trim_start: f64,
+        trim_end: f64,
+        trim_offset: f64,
+        morph_progress: f64,
+        emissive_override: Option<f64>,
+        evaluated_bones: Vec<EvaluatedBoneState>,
     }
 
     let mut local_map: HashMap<String, LocalEval> = HashMap::new();
@@ -1617,11 +2217,51 @@ pub fn evaluate_frame_with_physics(
         let scale = interpolate_vec3(kfs, time_sec, layer.transform.scale, |p| p.scale);
         let opacity = interpolate_f64(kfs, time_sec, layer.opacity.unwrap_or(1.0), |p| p.opacity)
             .clamp(0.0, 1.0);
+        let trim_start = interpolate_f64(
+            kfs,
+            time_sec,
+            layer.vector.as_ref().and_then(|v| v.trim_start).unwrap_or(0.0),
+            |p| p.trim_start,
+        );
+        let trim_end = interpolate_f64(
+            kfs,
+            time_sec,
+            layer.vector.as_ref().and_then(|v| v.trim_end).unwrap_or(1.0),
+            |p| p.trim_end,
+        );
+        let trim_offset = interpolate_f64(
+            kfs,
+            time_sec,
+            layer.vector.as_ref().and_then(|v| v.trim_offset).unwrap_or(0.0),
+            |p| p.trim_offset,
+        );
+        let morph_progress = interpolate_f64(
+            kfs,
+            time_sec,
+            layer.vector.as_ref().and_then(|v| v.morph_progress).unwrap_or(0.0),
+            |p| p.morph_progress,
+        );
+        let has_em_kf = kfs
+            .map(|list| list.iter().any(|k| k.properties.emissive_intensity.is_some()))
+            .unwrap_or(false);
+        let emissive_override = if has_em_kf {
+            Some(interpolate_f64(
+                kfs,
+                time_sec,
+                layer.material.as_ref().and_then(|m| m.emissive_intensity).unwrap_or(0.0),
+                |p| p.emissive_intensity,
+            ))
+        } else {
+            None
+        };
 
         if let Some((phys_pos, phys_rot)) = physics_map.get(&layer.id) {
             position = *phys_pos;
             rotation = *phys_rot;
         }
+
+        let evaluated_bones =
+            evaluate_skeleton_bones(layer.skeleton.as_ref(), time_sec - layer.start_sec);
 
         local_map.insert(
             layer.id.clone(),
@@ -1633,6 +2273,12 @@ pub fn evaluate_frame_with_physics(
                 local_scale: scale,
                 local_mat: mat4_from_trs(position, rotation, scale),
                 opacity,
+                trim_start,
+                trim_end,
+                trim_offset,
+                morph_progress,
+                emissive_override,
+                evaluated_bones,
             },
         );
     }
@@ -1692,7 +2338,7 @@ pub fn evaluate_frame_with_physics(
         if !entry.active {
             continue;
         }
-        pre_layers.push((layer, position, rotation, scale, world_mat, entry.opacity));
+        pre_layers.push((entry, position, rotation, scale, world_mat));
     }
 
     let cam_rig = scene.camera.as_ref().unwrap_or(&project.camera);
@@ -1732,22 +2378,28 @@ pub fn evaluate_frame_with_physics(
 
     let mut active_layers: Vec<EvaluatedLayerState> = pre_layers
         .into_iter()
-        .map(|(layer, position, rotation, scale, world_matrix, opacity)| {
+        .map(|(entry, position, rotation, scale, world_matrix)| {
             let dx = position[0] - camera_pos[0];
             let dy = position[1] - camera_pos[1];
             let dz = position[2] - camera_pos[2];
             let dist = (dx * dx + dy * dy + dz * dz).sqrt();
             EvaluatedLayerState {
-                id: layer.id.clone(),
-                kind: layer.kind.clone(),
-                local_time_sec: time_sec - layer.start_sec,
+                id: entry.layer.id.clone(),
+                kind: entry.layer.kind.clone(),
+                local_time_sec: time_sec - entry.layer.start_sec,
                 position,
                 rotation,
                 scale,
                 world_matrix,
-                opacity,
+                opacity: entry.opacity,
+                trim_start: entry.trim_start,
+                trim_end: entry.trim_end,
+                trim_offset: entry.trim_offset,
+                morph_progress: entry.morph_progress,
+                emissive_override: entry.emissive_override,
+                evaluated_bones: entry.evaluated_bones.clone(),
                 camera_distance: dist,
-                layer: layer.clone(),
+                layer: entry.layer.clone(),
             }
         })
         .collect();
@@ -1798,7 +2450,8 @@ pub fn evaluate_frame_with_physics(
 
     EvaluatedFrameState {
         frame_index,
-        time_sec,
+        time_sec: wall_time_sec,
+        remapped_time_sec: time_sec,
         width: project.canvas.width,
         height: project.canvas.height,
         background_color,

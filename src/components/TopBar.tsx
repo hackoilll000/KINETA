@@ -1,6 +1,13 @@
 import { Download } from 'lucide-react';
 
-export type PresetKey = 'showcase' | 'forest' | 'physics27d' | 'vertical' | 'explainer' | 'square';
+export type PresetKey =
+  | 'showcase'
+  | 'cinema'
+  | 'forest'
+  | 'physics27d'
+  | 'vertical'
+  | 'explainer'
+  | 'square';
 
 interface TopBarProps {
   activePreset: PresetKey;
@@ -10,6 +17,7 @@ interface TopBarProps {
 
 const PRESETS: Array<{ key: PresetKey; label: string }> = [
   { key: 'showcase', label: 'Showcase 16:9' },
+  { key: 'cinema', label: 'Cinema v1.0' },
   { key: 'forest', label: 'Forest 3D Rig' },
   { key: 'physics27d', label: 'Physics + 2.7D' },
   { key: 'vertical', label: 'Vertical 9:16' },

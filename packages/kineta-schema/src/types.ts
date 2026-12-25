@@ -58,6 +58,11 @@ export interface KeyframePropertyMap {
   color?: string;
   emissiveIntensity?: number;
   textReveal?: number; // 0..1 progress override
+  trimStart?: number; // 0..1 vector stroke start
+  trimEnd?: number; // 0..1 vector stroke end
+  trimOffset?: number; // -1..1 offset
+  morphProgress?: number; // 0..1 SVG path morph
+  blendshapes?: Record<string, number>;
   fov?: number;
   focalDistance?: number;
   aperture?: number;
@@ -100,26 +105,38 @@ export interface CameraRig {
   keyframes?: LayerKeyframe[];
 }
 
-export type LightType = 'ambient' | 'directional' | 'point';
+export type LightType = 'ambient' | 'directional' | 'point' | 'spot' | 'hemisphere';
 
 export interface LightRig {
   id: string;
   type: LightType;
   color: string;
+  groundColor?: string;
   intensity: number;
   position?: Vec3;
+  direction?: Vec3;
   castShadow?: boolean;
+  spotAngleDeg?: number;
+  spotPenumbra?: number;
+  shadowBias?: number;
+  shadowMapSize?: number;
 }
 
 export type BlendMode = 'normal' | 'add' | 'screen' | 'multiply';
 
-export type LayerKind = '2d' | '2.5d' | '2.7d' | '3d' | 'particles';
+export type LayerKind = '2d' | '2.5d' | '2.7d' | '3d' | 'particles' | 'volume';
+
+export interface LayerMaskConfig {
+  targetLayerId: string;
+  mode: 'alpha' | 'alphaInverted' | 'luma';
+}
 
 export interface BaseLayer {
   id: string;
   name: string;
   kind: LayerKind;
   parentId?: string;
+  mask?: LayerMaskConfig;
   startSec: number;
   endSec: number;
   visible?: boolean;
@@ -137,12 +154,15 @@ export type Shape2DType = 'rect' | 'circle' | 'ring' | 'line' | 'polygon' | 'svg
 export interface Text2DConfig {
   content: string;
   fontFamily?: string;
+  fontPath?: string;
   fontSize: number;
   fontWeight?: number;
   letterSpacing?: number;
   lineHeight?: number;
   align?: 'left' | 'center' | 'right';
   color: string;
+  strokeColor?: string;
+  strokeWidth?: number;
   staggerBy?: 'none' | 'word' | 'char';
   staggerDelaySec?: number;
   staggerDurationSec?: number;
@@ -158,6 +178,11 @@ export interface Vector2DConfig {
   sides?: number;
   points?: Vec2[];
   svgPath?: string;
+  morphToSvgPath?: string;
+  morphProgress?: number;
+  trimStart?: number;
+  trimEnd?: number;
+  trimOffset?: number;
   fill?: string;
   stroke?: string;
   strokeWidth?: number;
@@ -265,6 +290,35 @@ export interface Sprite27DConfig {
   svgPath?: string;
 }
 
+export interface SkeletonBoneConfig {
+  id: string;
+  parentId?: string;
+  position: Vec3;
+  rotation?: Vec3;
+  length: number;
+  radius?: number;
+  color?: string;
+}
+
+export interface IkTargetConfig {
+  endBoneId: string;
+  chainLength: number;
+  targetPosition: Vec3;
+  poleVector?: Vec3;
+  solver?: 'twoBone' | 'fabrik';
+  keyframes?: LayerKeyframe[];
+}
+
+export interface SkeletonConfig {
+  bones: SkeletonBoneConfig[];
+  ikTargets?: IkTargetConfig[];
+}
+
+export interface SkinWeightEntry {
+  joints: [number, number, number, number];
+  weights: [number, number, number, number];
+}
+
 export interface Layer27D extends BaseLayer {
   kind: '2.7d';
   billboard: 'full' | 'cylindrical-y' | 'none';
@@ -274,6 +328,8 @@ export interface Layer27D extends BaseLayer {
   height?: number;
   rig?: StickmanRigConfig;
   sprite?: Sprite27DConfig;
+  skeleton?: SkeletonConfig;
+  blendshapes?: Record<string, number>;
 }
 
 export type Mesh3DType =
@@ -288,12 +344,36 @@ export type Mesh3DType =
   | 'cone'
   | 'capsule'
   | 'plane'
+  | 'cloth'
+  | 'instanced'
   | 'customMesh'
   | 'gltf';
 
 export interface HeightNoiseConfig {
   amplitude: number;
   frequency: number;
+  seed: number;
+}
+
+export type ShadingModel = 'pbr' | 'cel' | 'unlit' | 'glass' | 'water';
+
+export type ProceduralTextureType =
+  | 'perlin'
+  | 'worley'
+  | 'wood'
+  | 'marble'
+  | 'brick'
+  | 'waterRipple'
+  | 'grid';
+
+export interface ProceduralTextureConfig {
+  type: ProceduralTextureType;
+  scale: number;
+  octaves?: number;
+  colorA: string;
+  colorB: string;
+  bumpStrength?: number;
+  speed?: number;
   seed: number;
 }
 
@@ -305,6 +385,48 @@ export interface Material3DConfig {
   emissiveIntensity?: number;
   wireframe?: boolean;
   wireframeColor?: string;
+  shadingModel?: ShadingModel;
+  celBands?: number;
+  outlineWidth?: number;
+  outlineColor?: string;
+  rimColor?: string;
+  rimPower?: number;
+  rimIntensity?: number;
+  subsurfaceColor?: string;
+  subsurfaceIntensity?: number;
+  ior?: number;
+  transmission?: number;
+  proceduralTexture?: ProceduralTextureConfig;
+}
+
+export interface ClothConfig {
+  rows: number;
+  cols: number;
+  spacing: number;
+  pinIndices: number[];
+  stiffness: number;
+  wind: Vec3;
+  turbulence: number;
+  damping: number;
+  seed: number;
+}
+
+export interface FractureConfig {
+  triggerTimeSec: number;
+  shards: number;
+  impulseStrength: number;
+  seed: number;
+}
+
+export interface InstancedScatterConfig {
+  baseMesh: Exclude<Mesh3DType, 'instanced' | 'cloth' | 'customMesh' | 'gltf'>;
+  count: number;
+  areaSize: Vec3;
+  scaleRange?: Vec2;
+  rotationJitterDeg?: Vec3;
+  terrainLayerId?: string;
+  windSway?: number;
+  seed: number;
 }
 
 export interface Layer3D extends BaseLayer {
@@ -324,7 +446,14 @@ export interface Layer3D extends BaseLayer {
   heightNoise?: HeightNoiseConfig;
   vertices?: Vec3[];
   indices?: number[];
+  uvs?: Vec2[];
   vertexColors?: string[];
+  cloth?: ClothConfig;
+  fracture?: FractureConfig;
+  instanced?: InstancedScatterConfig;
+  skeleton?: SkeletonConfig;
+  blendshapes?: Record<string, number>;
+  skinWeights?: SkinWeightEntry[];
   material: Material3DConfig;
 }
 
@@ -340,6 +469,12 @@ export type ParticlePreset =
 export interface ParticleLayer extends BaseLayer {
   kind: 'particles';
   preset: ParticlePreset;
+  mode?: 'points' | 'volumetricGrid';
+  gridSize?: number;
+  boundsSize?: Vec3;
+  buoyancy?: number;
+  vorticity?: number;
+  dissipation?: number;
   emitterPosition: Vec3;
   emitRate: number;
   maxParticles: number;
@@ -351,7 +486,33 @@ export interface ParticleLayer extends BaseLayer {
   seed: number;
 }
 
-export type KinetaLayer = Layer2D | Layer25D | Layer27D | Layer3D | ParticleLayer;
+export type VolumePreset = 'steam' | 'smoke' | 'fire' | 'clouds' | 'magic-aura';
+
+export interface VolumeLayer extends BaseLayer {
+  kind: 'volume';
+  preset: VolumePreset;
+  gridSize?: number;
+  boundsSize?: Vec3;
+  nozzlePosition?: Vec3;
+  nozzleRadius?: number;
+  velocity?: Vec3;
+  buoyancy?: number;
+  vorticity?: number;
+  dissipation?: number;
+  temperature?: number;
+  colorCore?: string;
+  colorMid?: string;
+  colorSmoke?: string;
+  seed: number;
+}
+
+export type KinetaLayer =
+  | Layer2D
+  | Layer25D
+  | Layer27D
+  | Layer3D
+  | ParticleLayer
+  | VolumeLayer;
 
 export interface AudioMarker {
   timeSec: number;
@@ -368,6 +529,13 @@ export interface AudioTrack {
   volume?: number;
   bpm?: number;
   beatOffsetSec?: number;
+  fadeInSec?: number;
+  fadeOutSec?: number;
+  trimStartSec?: number;
+  trimEndSec?: number;
+  duckUnderTrackId?: string;
+  duckDb?: number;
+  reverb?: number;
   markers?: AudioMarker[];
 }
 
@@ -413,11 +581,64 @@ export interface BloomConfig {
   intensity: number;
 }
 
+export interface GodRaysConfig {
+  enabled: boolean;
+  intensity: number;
+  decay: number;
+  density: number;
+  samples?: number;
+}
+
+export interface ReflectionsConfig {
+  enabled: boolean;
+  planeY?: number;
+  intensity: number;
+  roughness?: number;
+}
+
+export interface ColorGradeConfig {
+  shadowsRgb?: Vec3;
+  midtonesRgb?: Vec3;
+  highlightsRgb?: Vec3;
+}
+
+export interface PostProcessConfig {
+  toneMapping?: 'none' | 'aces' | 'reinhard';
+  exposure?: number;
+  contrast?: number;
+  saturation?: number;
+  chromaticAberration?: number;
+  vignette?: number;
+  filmGrain?: number;
+  letterboxAspect?: number;
+  colorGrade?: ColorGradeConfig;
+}
+
 export interface EnvironmentConfig {
   skyTopColor?: string;
   skyBottomColor?: string;
+  sunDirection?: Vec3;
+  sunColor?: string;
   fog?: FogConfig;
   bloom?: BloomConfig;
+  godRays?: GodRaysConfig;
+  reflections?: ReflectionsConfig;
+  postProcess?: PostProcessConfig;
+}
+
+export interface TimeRemapFreezeFrame {
+  timeSec: number;
+  durationSec: number;
+}
+
+export interface TimeRemapSpeedPoint {
+  timeSec: number;
+  speed: number;
+}
+
+export interface TimeRemapConfig {
+  freezeFrames?: TimeRemapFreezeFrame[];
+  speedCurve?: TimeRemapSpeedPoint[];
 }
 
 export interface KinetaScene {
@@ -429,6 +650,7 @@ export interface KinetaScene {
   environment?: EnvironmentConfig;
   camera?: CameraRig;
   lights?: LightRig[];
+  timeRemap?: TimeRemapConfig;
   layers: KinetaLayer[];
 }
 
@@ -507,6 +729,25 @@ export interface EvaluatedParticle {
   rotationDeg: number;
 }
 
+export interface EvaluatedBoneState {
+  id: string;
+  parentId?: string;
+  worldHead: Vec3;
+  worldTail: Vec3;
+  radius: number;
+  color: string;
+  worldMatrix: number[];
+}
+
+export interface EvaluatedVolumeVoxel {
+  position: Vec3;
+  radius: number;
+  density: number;
+  temperature: number;
+  colorHex: string;
+  opacity: number;
+}
+
 export interface EvaluatedCaptionWord {
   word: string;
   active: boolean;
@@ -539,8 +780,16 @@ export interface EvaluatedLayer {
   colorOverride?: string;
   emissiveIntensityOverride?: number;
   textReveal: number;
+  trimStart?: number;
+  trimEnd?: number;
+  trimOffset?: number;
+  morphProgress?: number;
+  blendshapes?: Record<string, number>;
   glyphs?: EvaluatedGlyphState[];
   particles?: EvaluatedParticle[];
+  evaluatedBones?: EvaluatedBoneState[];
+  volumeVoxels?: EvaluatedVolumeVoxel[];
+  volumeHash?: string;
   chartProgress?: number;
   codeRevealProgress?: number;
   cameraDistance: number;
@@ -549,13 +798,21 @@ export interface EvaluatedLayer {
 export interface EvaluatedEnvironment {
   skyTopColor: string;
   skyBottomColor: string;
+  sunDirection: Vec3;
+  sunColor: string;
   fog: FogConfig;
   bloom: BloomConfig;
+  godRays: GodRaysConfig;
+  reflections: ReflectionsConfig;
+  postProcess: PostProcessConfig;
 }
+
+export type RenderPassMode = 'beauty' | 'depth' | 'normal' | 'wireframe' | 'silhouette';
 
 export interface EvaluatedFrame {
   frameIndex: number;
   timeSec: number;
+  remappedTimeSec?: number;
   fps: number;
   width: number;
   height: number;

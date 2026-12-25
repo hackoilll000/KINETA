@@ -1,12 +1,21 @@
-import type { HeightNoiseConfig, Layer3D, Mesh3DType, Vec3 } from '@kineta/schema';
+import { mulberry32, simulateClothUpToFrame } from '@kineta/physics';
+import type {
+  HeightNoiseConfig,
+  Layer3D,
+  Mesh3DType,
+  ProceduralTextureConfig,
+  Vec3,
+} from '@kineta/schema';
+import { resolveCachedOrInlineGltf } from './gltfLoader';
 
 export type Mat4 = Float32Array;
 
 export interface MeshGeometry {
   positions: Float32Array;
   normals: Float32Array;
-  indices: Uint16Array;
-  wireEdges: Uint16Array;
+  indices: Uint32Array;
+  wireEdges: Uint32Array;
+  uvs?: Float32Array;
   colors?: Float32Array;
 }
 
@@ -66,6 +75,28 @@ export function mat4Perspective(fovDeg: number, aspect: number, near: number, fa
   return m;
 }
 
+export function mat4Ortho(
+  left: number,
+  right: number,
+  bottom: number,
+  top: number,
+  near: number,
+  far: number
+): Mat4 {
+  const m = new Float32Array(16);
+  const lr = 1 / (left - right);
+  const bt = 1 / (bottom - top);
+  const nf = 1 / (near - far);
+  m[0] = -2 * lr;
+  m[5] = -2 * bt;
+  m[10] = 2 * nf;
+  m[12] = (left + right) * lr;
+  m[13] = (top + bottom) * bt;
+  m[14] = (far + near) * nf;
+  m[15] = 1;
+  return m;
+}
+
 export function mat4LookAt(eye: Vec3, target: Vec3, up: Vec3 = [0, 1, 0]): Mat4 {
   const z = vec3Normalize(vec3Sub(eye, target));
   const x = vec3Normalize(vec3Cross(up, z));
@@ -94,10 +125,6 @@ export function mat4LookAt(eye: Vec3, target: Vec3, up: Vec3 = [0, 1, 0]): Mat4 
   return m;
 }
 
-/**
- * Column-major TRS transform matrix matching evaluator.ts & Rust schema.rs:
- * M = T * Rz * Ry * Rx * S (scale -> rotateX -> rotateY -> rotateZ -> translate).
- */
 export function mat4FromTRS(pos: Vec3, rotDeg: Vec3, scale: Vec3): Mat4 {
   const rx = (rotDeg[0] * Math.PI) / 180;
   const ry = (rotDeg[1] * Math.PI) / 180;
@@ -139,7 +166,6 @@ export function transformPointMat4(m: Float32Array, p: Vec3): Vec3 {
 }
 
 export function transformNormalMat4(m: Float32Array, n: Vec3): Vec3 {
-  // Cofactor of upper 3x3 handles non-uniform scale accurately
   const a00 = m[0], a01 = m[4], a02 = m[8];
   const a10 = m[1], a11 = m[5], a12 = m[9];
   const a20 = m[2], a21 = m[6], a22 = m[10];
@@ -222,6 +248,167 @@ function parseColorRgb01(hex: string | undefined): [number, number, number] {
   return [0.89, 0.89, 0.91];
 }
 
+// ============================================================================
+// Seeded 3D Procedural Noise & Textures (Cross-Backend Deterministic)
+// ============================================================================
+
+function hash3i(ix: number, iy: number, iz: number, seed: number): number {
+  let h = (Math.imul(ix, 374761393) + Math.imul(iy, 668265263) + Math.imul(iz, 2147483647) + Math.imul(seed, 1442695041)) | 0;
+  h = Math.imul(h ^ (h >>> 13), 1274126177);
+  h = h ^ (h >>> 16);
+  return ((h >>> 0) % 100000) / 100000;
+}
+
+export function noise3D(x: number, y: number, z: number, seed: number): number {
+  const ix = Math.floor(x);
+  const iy = Math.floor(y);
+  const iz = Math.floor(z);
+  const fx = x - ix;
+  const fy = y - iy;
+  const fz = z - iz;
+  const ux = fx * fx * (3 - 2 * fx);
+  const uy = fy * fy * (3 - 2 * fy);
+  const uz = fz * fz * (3 - 2 * fz);
+
+  const n000 = hash3i(ix, iy, iz, seed);
+  const n100 = hash3i(ix + 1, iy, iz, seed);
+  const n010 = hash3i(ix, iy + 1, iz, seed);
+  const n110 = hash3i(ix + 1, iy + 1, iz, seed);
+  const n001 = hash3i(ix, iy, iz + 1, seed);
+  const n101 = hash3i(ix + 1, iy, iz + 1, seed);
+  const n011 = hash3i(ix, iy + 1, iz + 1, seed);
+  const n111 = hash3i(ix + 1, iy + 1, iz + 1, seed);
+
+  const nx00 = n000 + (n100 - n000) * ux;
+  const nx10 = n010 + (n110 - n010) * ux;
+  const nx01 = n001 + (n101 - n001) * ux;
+  const nx11 = n011 + (n111 - n011) * ux;
+
+  const nxy0 = nx00 + (nx10 - nx00) * uy;
+  const nxy1 = nx01 + (nx11 - nx01) * uy;
+  return nxy0 + (nxy1 - nxy0) * uz;
+}
+
+export function fbm3D(x: number, y: number, z: number, seed: number, octaves = 4): number {
+  let sum = 0;
+  let amp = 0.5;
+  let freq = 1;
+  let norm = 0;
+  const oct = Math.max(1, Math.min(6, Math.round(octaves)));
+  for (let i = 0; i < oct; i++) {
+    sum += amp * noise3D(x * freq, y * freq, z * freq, seed + i * 97);
+    norm += amp;
+    amp *= 0.5;
+    freq *= 2.02;
+  }
+  return sum / Math.max(1e-5, norm);
+}
+
+export function worley3D(x: number, y: number, z: number, seed: number): number {
+  const ix = Math.floor(x);
+  const iy = Math.floor(y);
+  const iz = Math.floor(z);
+  let minD = 99;
+  for (let dz = -1; dz <= 1; dz++) {
+    for (let dy = -1; dy <= 1; dy++) {
+      for (let dx = -1; dx <= 1; dx++) {
+        const cx = ix + dx;
+        const cy = iy + dy;
+        const cz = iz + dz;
+        const px = cx + hash3i(cx, cy, cz, seed + 13);
+        const py = cy + hash3i(cx, cy, cz, seed + 37);
+        const pz = cz + hash3i(cx, cy, cz, seed + 71);
+        const d = Math.hypot(x - px, y - py, z - pz);
+        if (d < minD) minD = d;
+      }
+    }
+  }
+  return Math.min(1, minD);
+}
+
+export function sampleProceduralScalar3D(
+  worldPos: Vec3,
+  cfg: ProceduralTextureConfig,
+  timeSec: number
+): number {
+  const s = cfg.scale;
+  const tOff = (cfg.speed ?? 0) * timeSec;
+  const px = worldPos[0] * s;
+  const py = worldPos[1] * s;
+  const pz = worldPos[2] * s;
+  const oct = cfg.octaves ?? 4;
+
+  switch (cfg.type) {
+    case 'perlin':
+      return fbm3D(px + tOff, py, pz + tOff * 0.5, cfg.seed, oct);
+    case 'worley':
+      return 1 - worley3D(px + tOff, py, pz + tOff, cfg.seed);
+    case 'wood': {
+      const n = fbm3D(px * 0.45, py * 0.2, pz * 0.45, cfg.seed, oct);
+      const rings = Math.hypot(px, pz) + n * 4.5;
+      return 0.5 + 0.5 * Math.sin(rings * 6.28318);
+    }
+    case 'marble': {
+      const n = fbm3D(px, py, pz, cfg.seed, oct);
+      return 0.5 + 0.5 * Math.sin((px + pz) * 2.2 + n * 6.5);
+    }
+    case 'brick': {
+      const row = Math.floor(py * 2.0);
+      const bx = (px * 1.2 + (row & 1 ? 0.5 : 0)) % 1;
+      const by = (py * 2.0) % 1;
+      const u = bx < 0 ? bx + 1 : bx;
+      const v = by < 0 ? by + 1 : by;
+      const mortar = u < 0.08 || u > 0.94 || v < 0.1 || v > 0.9;
+      return mortar ? 0.15 : 0.72 + 0.28 * noise3D(px, py, pz, cfg.seed);
+    }
+    case 'waterRipple': {
+      const w1 = Math.sin(px * 3.1 + tOff * 3.4) * Math.cos(pz * 2.7 - tOff * 2.6);
+      const w2 = fbm3D(px + tOff * 0.7, py, pz - tOff * 0.9, cfg.seed, 3);
+      return Math.max(0, Math.min(1, 0.5 + w1 * 0.28 + (w2 - 0.5) * 0.55));
+    }
+    case 'grid': {
+      const gx = Math.abs((((px % 1) + 1) % 1) - 0.5);
+      const gz = Math.abs((((pz % 1) + 1) % 1) - 0.5);
+      return gx > 0.44 || gz > 0.44 ? 0.95 : 0.15;
+    }
+  }
+}
+
+export function evaluateProceduralTextureColor3D(
+  worldPos: Vec3,
+  cfg: ProceduralTextureConfig,
+  timeSec: number
+): [number, number, number] {
+  const f = sampleProceduralScalar3D(worldPos, cfg, timeSec);
+  const cA = parseColorRgb01(cfg.colorA);
+  const cB = parseColorRgb01(cfg.colorB);
+  return [
+    cA[0] + (cB[0] - cA[0]) * f,
+    cA[1] + (cB[1] - cA[1]) * f,
+    cA[2] + (cB[2] - cA[2]) * f,
+  ];
+}
+
+export function evaluateProceduralBumpNormal3D(
+  worldPos: Vec3,
+  normal: Vec3,
+  cfg: ProceduralTextureConfig,
+  timeSec: number
+): Vec3 {
+  const strength = cfg.bumpStrength ?? 0;
+  if (strength <= 0.001) return normal;
+  const eps = 1.5;
+  const h0 = sampleProceduralScalar3D(worldPos, cfg, timeSec);
+  const hx = sampleProceduralScalar3D([worldPos[0] + eps, worldPos[1], worldPos[2]], cfg, timeSec);
+  const hy = sampleProceduralScalar3D([worldPos[0], worldPos[1] + eps, worldPos[2]], cfg, timeSec);
+  const hz = sampleProceduralScalar3D([worldPos[0], worldPos[1], worldPos[2] + eps], cfg, timeSec);
+  return vec3Normalize([
+    normal[0] - ((hx - h0) / eps) * strength * 4.0,
+    normal[1] - ((hy - h0) / eps) * strength * 4.0,
+    normal[2] - ((hz - h0) / eps) * strength * 4.0,
+  ]);
+}
+
 function finalizeFlatMesh(
   verts: number[],
   tris: number[],
@@ -264,8 +451,8 @@ function finalizeFlatMesh(
   return {
     positions: new Float32Array(posList),
     normals: new Float32Array(normList),
-    indices: new Uint16Array(idxList),
-    wireEdges: new Uint16Array(wireList),
+    indices: new Uint32Array(idxList),
+    wireEdges: new Uint32Array(wireList),
     colors: colorList ? new Float32Array(colorList) : undefined,
   };
 }
@@ -368,8 +555,8 @@ function buildTorus(radius: number, radialSegs = 28, tubularSegs = 14): MeshGeom
   return {
     positions: new Float32Array(pos),
     normals: new Float32Array(norm),
-    indices: new Uint16Array(idx),
-    wireEdges: new Uint16Array(wire),
+    indices: new Uint32Array(idx),
+    wireEdges: new Uint32Array(wire),
   };
 }
 
@@ -430,8 +617,8 @@ function buildTorusKnot(
   return {
     positions: new Float32Array(pos),
     normals: new Float32Array(norm),
-    indices: new Uint16Array(idx),
-    wireEdges: new Uint16Array(wire),
+    indices: new Uint32Array(idx),
+    wireEdges: new Uint32Array(wire),
   };
 }
 
@@ -473,8 +660,8 @@ function buildSphere(radius: number, rings = 14, sectors = 22): MeshGeometry {
   return {
     positions: new Float32Array(pos),
     normals: new Float32Array(norm),
-    indices: new Uint16Array(idx),
-    wireEdges: new Uint16Array(wire),
+    indices: new Uint32Array(idx),
+    wireEdges: new Uint32Array(wire),
   };
 }
 
@@ -493,7 +680,6 @@ function buildCylinder(
 
   const slope = height > 1e-4 ? (radiusBottom - radiusTop) / height : 0;
 
-  // Side wall
   const sideStart = 0;
   for (let yStep = 0; yStep <= 1; yStep++) {
     const y = yStep === 0 ? halfH : -halfH;
@@ -518,7 +704,6 @@ function buildCylinder(
     wire.push(topA, botA, topA, topB, botA, botB);
   }
 
-  // Top cap (+Y normal)
   if (radiusTop > 0.001) {
     const centerIdx = pos.length / 3;
     pos.push(0, halfH, 0);
@@ -534,7 +719,6 @@ function buildCylinder(
     }
   }
 
-  // Bottom cap (-Y normal)
   if (radiusBottom > 0.001) {
     const centerIdx = pos.length / 3;
     pos.push(0, -halfH, 0);
@@ -553,8 +737,8 @@ function buildCylinder(
   return {
     positions: new Float32Array(pos),
     normals: new Float32Array(norm),
-    indices: new Uint16Array(idx),
-    wireEdges: new Uint16Array(wire),
+    indices: new Uint32Array(idx),
+    wireEdges: new Uint32Array(wire),
   };
 }
 
@@ -605,8 +789,8 @@ function buildCapsule(radius: number, height: number, radialSegs = 20): MeshGeom
   return {
     positions: new Float32Array(pos),
     normals: new Float32Array(norm),
-    indices: new Uint16Array(idx),
-    wireEdges: new Uint16Array(wire),
+    indices: new Uint32Array(idx),
+    wireEdges: new Uint32Array(wire),
   };
 }
 
@@ -649,6 +833,7 @@ function buildPlane(
   const subZ = Math.max(1, Math.min(96, Math.round(subZRaw)));
   const pos: number[] = [];
   const norm: number[] = [];
+  const uvs: number[] = [];
   const idx: number[] = [];
   const wire: number[] = [];
 
@@ -656,11 +841,14 @@ function buildPlane(
   const epsZ = Math.max(1, depth / subZ) * 0.5;
 
   for (let iz = 0; iz <= subZ; iz++) {
-    const z = (iz / subZ - 0.5) * depth;
+    const v = iz / subZ;
+    const z = (v - 0.5) * depth;
     for (let ix = 0; ix <= subX; ix++) {
-      const x = (ix / subX - 0.5) * width;
+      const u = ix / subX;
+      const x = (u - 0.5) * width;
       const y = samplePlaneHeight(x, z, heightNoise);
       pos.push(x, y, z);
+      uvs.push(u, v);
 
       if (heightNoise && heightNoise.amplitude !== 0) {
         const hL = samplePlaneHeight(x - epsX, z, heightNoise);
@@ -690,8 +878,9 @@ function buildPlane(
   return {
     positions: new Float32Array(pos),
     normals: new Float32Array(norm),
-    indices: new Uint16Array(idx),
-    wireEdges: new Uint16Array(wire),
+    uvs: new Float32Array(uvs),
+    indices: new Uint32Array(idx),
+    wireEdges: new Uint32Array(wire),
   };
 }
 
@@ -705,6 +894,138 @@ function buildCustomMesh(
     flatVerts.push(v[0], v[1], v[2]);
   }
   return finalizeFlatMesh(flatVerts, indices, vertexColors);
+}
+
+/**
+ * Generates deterministic instanced scattered geometry (grass blades, pebbles, debris, trees)
+ * into a unified GPU/CPU batch buffer.
+ */
+export function buildInstancedScatterMesh(
+  layer: Layer3D,
+  timeSec = 0,
+  terrainNoise?: HeightNoiseConfig
+): MeshGeometry {
+  const cfg = layer.instanced;
+  if (!cfg) return buildCube(layer.radius ?? 40);
+
+  const count = Math.max(1, Math.min(50000, Math.round(cfg.count)));
+  // Keep per-instance prototype lightweight when count is very large
+  const segs = count > 2500 ? 4 : count > 600 ? 6 : 10;
+  const proto = getProceduralMesh(cfg.baseMesh, layer.radius ?? 14, segs);
+  const protoVerts = proto.positions.length / 3;
+  const protoTris = proto.indices.length;
+
+  // Cap merged buffer safely at <= 180k triangles for mobile GPU safety while honoring deterministic subsampling
+  const renderCount = Math.min(count, Math.max(1, Math.floor(180000 / Math.max(1, protoTris / 3))));
+
+  const posOut = new Float32Array(renderCount * protoVerts * 3);
+  const normOut = new Float32Array(renderCount * protoVerts * 3);
+  const idxOut = new Uint32Array(renderCount * protoTris);
+  const wireOut = new Uint32Array(renderCount * proto.wireEdges.length);
+
+  const rng = mulberry32(cfg.seed >>> 0);
+  const area = cfg.areaSize;
+  const minS = cfg.scaleRange ? cfg.scaleRange[0] : 0.65;
+  const maxS = cfg.scaleRange ? cfg.scaleRange[1] : 1.35;
+  const jitter = cfg.rotationJitterDeg ?? [8, 360, 8];
+  const windSway = cfg.windSway ?? 0;
+
+  for (let inst = 0; inst < renderCount; inst++) {
+    const ox = (rng() - 0.5) * area[0];
+    const oyBase = (rng() - 0.5) * area[1];
+    const oz = (rng() - 0.5) * area[2];
+    const oy = oyBase + samplePlaneHeight(ox, oz, terrainNoise);
+    const s = minS + rng() * (maxS - minS);
+    const sway = windSway * Math.sin(timeSec * 3.1 + ox * 0.03 + oz * 0.02);
+    const rx = (rng() - 0.5) * jitter[0] + sway;
+    const ry = (rng() - 0.5) * jitter[1];
+    const rz = (rng() - 0.5) * jitter[2] + sway * 0.7;
+
+    const m = mat4FromTRS([ox, oy, oz], [rx, ry, rz], [s, s, s]);
+    const vBase = inst * protoVerts;
+
+    for (let v = 0; v < protoVerts; v++) {
+      const p3 = v * 3;
+      const wp = transformPointMat4(m, [
+        proto.positions[p3],
+        proto.positions[p3 + 1],
+        proto.positions[p3 + 2],
+      ]);
+      const wn = transformNormalMat4(m, [
+        proto.normals[p3],
+        proto.normals[p3 + 1],
+        proto.normals[p3 + 2],
+      ]);
+      const outOff = (vBase + v) * 3;
+      posOut[outOff] = wp[0];
+      posOut[outOff + 1] = wp[1];
+      posOut[outOff + 2] = wp[2];
+      normOut[outOff] = wn[0];
+      normOut[outOff + 1] = wn[1];
+      normOut[outOff + 2] = wn[2];
+    }
+
+    const iOff = inst * protoTris;
+    for (let t = 0; t < protoTris; t++) {
+      idxOut[iOff + t] = vBase + proto.indices[t];
+    }
+    const wOff = inst * proto.wireEdges.length;
+    for (let w = 0; w < proto.wireEdges.length; w++) {
+      wireOut[wOff + w] = vBase + proto.wireEdges[w];
+    }
+  }
+
+  return {
+    positions: posOut,
+    normals: normOut,
+    indices: idxOut,
+    wireEdges: wireOut,
+  };
+}
+
+export function buildGeometryFromCloth(
+  layer: Layer3D,
+  frameIndex: number,
+  fps: number
+): MeshGeometry {
+  const c = layer.cloth;
+  if (!c) return buildPlane(120, 120, 8, 8);
+  const cloth = simulateClothUpToFrame(
+    {
+      id: layer.id,
+      rows: c.rows,
+      cols: c.cols,
+      spacing: c.spacing,
+      pinIndices: c.pinIndices,
+      stiffness: c.stiffness,
+      wind: c.wind,
+      turbulence: c.turbulence,
+      damping: c.damping,
+      floorY: layer.groundY,
+      seed: c.seed,
+    },
+    frameIndex,
+    fps
+  );
+
+  const wire = new Uint32Array(cloth.indices.length * 2);
+  for (let i = 0; i < cloth.indices.length; i += 3) {
+    const w = i * 2;
+    wire[w] = cloth.indices[i];
+    wire[w + 1] = cloth.indices[i + 1];
+    wire[w + 2] = cloth.indices[i + 1];
+    wire[w + 3] = cloth.indices[i + 2];
+    wire[w + 4] = cloth.indices[i + 2];
+    wire[w + 5] = cloth.indices[i];
+  }
+
+  return {
+    positions: cloth.positions,
+    normals: cloth.normals,
+    uvs: cloth.uvs,
+    indices: cloth.indices,
+    wireEdges: wire,
+  };
 }
 
 const meshCache = new Map<string, MeshGeometry>();
@@ -746,10 +1067,12 @@ export function getProceduralMesh(
       geom = buildCapsule(radius, radius * 2.5, segments);
       break;
     case 'plane':
+    case 'cloth':
       geom = buildPlane(radius * 4, radius * 4, 16, 16);
       break;
     case 'icosahedron':
     case 'gltf':
+    case 'instanced':
     default:
       geom = buildIcosahedron(radius);
       break;
@@ -759,7 +1082,11 @@ export function getProceduralMesh(
   return geom;
 }
 
-export function getLayerMesh(layer: Layer3D): MeshGeometry {
+export function getLayerMesh(
+  layer: Layer3D,
+  frameIndex = 0,
+  fps = 30
+): MeshGeometry {
   const radius = layer.radius ?? 120;
   const segments = layer.radialSegments ?? layer.segments ?? 24;
 
@@ -807,6 +1134,18 @@ export function getLayerMesh(layer: Layer3D): MeshGeometry {
       meshCache.set(key, g);
       return g;
     }
+    case 'cloth':
+      return buildGeometryFromCloth(layer, frameIndex, fps);
+    case 'instanced':
+      return buildInstancedScatterMesh(layer, frameIndex / Math.max(1, fps));
+    case 'gltf': {
+      const gltf = resolveCachedOrInlineGltf(layer.gltfUrl);
+      if (gltf) return gltf.mesh;
+      if (layer.vertices && layer.indices && layer.vertices.length >= 3 && layer.indices.length >= 3) {
+        return buildCustomMesh(layer.vertices, layer.indices, layer.vertexColors);
+      }
+      return getProceduralMesh('icosahedron', radius, segments);
+    }
     case 'customMesh': {
       const verts = layer.vertices ?? [
         [-60, -60, 0],
@@ -820,4 +1159,3 @@ export function getLayerMesh(layer: Layer3D): MeshGeometry {
       return getProceduralMesh(layer.meshType, radius, segments);
   }
 }
-

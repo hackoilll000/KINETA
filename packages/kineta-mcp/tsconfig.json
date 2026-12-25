@@ -6,11 +6,13 @@
     "rootDir": "./src",
     "types": ["node"],
     "paths": {
+      "@kineta/physics": ["../kineta-physics/src/index.ts"],
       "@kineta/render": ["../kineta-render/src/index.ts"],
       "@kineta/schema": ["../kineta-schema/src/index.ts"]
     }
   },
   "references": [
+    { "path": "../kineta-physics" },
     { "path": "../kineta-render" },
     { "path": "../kineta-schema" }
   ],

@@ -1,13 +1,21 @@
+import { mulberry32 } from '@kineta/physics';
 import {
   evaluateSceneFrame,
+  type EvaluatedBoneState,
+  type EvaluatedCamera,
   type EvaluatedCaptionState,
   type EvaluatedFrame,
   type EvaluatedLayer,
+  type EvaluatedVolumeVoxel,
+  type FogConfig,
   type KinetaProject,
   type Layer25D,
   type Layer27D,
   type Layer2D,
+  type Layer3D,
   type ParticleLayer,
+  type PostProcessConfig,
+  type RenderPassMode,
   type Vec3,
 } from '@kineta/schema';
 import { render3DMeshSoftware } from './cpuFallback';
@@ -19,12 +27,14 @@ import {
   type Mat4,
 } from './math3d';
 import { computeStickmanGeometry } from './stickman27d';
-import { WebGL2MeshPipeline } from './webgl2Pipeline';
+import { morphSvgPolylines, parseSvgPathToPolylines, trimSvgPolylines } from './svgPaths';
+import { parseHexColorRgb, WebGL2MeshPipeline } from './webgl2Pipeline';
 import { WebGPUMeshPipeline } from './webgpuPipeline';
 import type { RenderBackend } from './wgslShaders';
 
 export interface RenderOptions {
   backend?: RenderBackend;
+  renderPass?: RenderPassMode;
   showSafeFrames?: boolean;
   showDepthGrid?: boolean;
   cameraOrbitOffset?: [number, number];
@@ -63,6 +73,15 @@ function drawRoundedRectPath(
   ctx.closePath();
 }
 
+function acesToneMapChannel(x: number): number {
+  const a = 2.51;
+  const b = 0.03;
+  const c = 2.43;
+  const d = 0.59;
+  const e = 0.14;
+  return Math.max(0, Math.min(1, (x * (a * x + b)) / (x * (c * x + d) + e)));
+}
+
 export class KinetaRenderer {
   private targetCanvas: HTMLCanvasElement;
   private ctx: CanvasRenderingContext2D;
@@ -70,6 +89,10 @@ export class KinetaRenderer {
   private backdropCtx: CanvasRenderingContext2D;
   private bloomCanvas: HTMLCanvasElement;
   private bloomCtx: CanvasRenderingContext2D;
+  private workCanvas: HTMLCanvasElement;
+  private workCtx: CanvasRenderingContext2D;
+  private maskCanvas: HTMLCanvasElement;
+  private maskCtx: CanvasRenderingContext2D;
   private webgpuPipeline: WebGPUMeshPipeline;
   private webglPipeline: WebGL2MeshPipeline;
 
@@ -100,6 +123,20 @@ export class KinetaRenderer {
     }
     this.bloomCtx = blCtx;
 
+    this.workCanvas = document.createElement('canvas');
+    const wCtx = this.workCanvas.getContext('2d', { willReadFrequently: true });
+    if (!wCtx) {
+      throw new Error('KINETA: Unable to acquire offscreen layer work context.');
+    }
+    this.workCtx = wCtx;
+
+    this.maskCanvas = document.createElement('canvas');
+    const mCtx = this.maskCanvas.getContext('2d', { willReadFrequently: true });
+    if (!mCtx) {
+      throw new Error('KINETA: Unable to acquire offscreen mask context.');
+    }
+    this.maskCtx = mCtx;
+
     this.webgpuPipeline = new WebGPUMeshPipeline();
     this.webglPipeline = new WebGL2MeshPipeline({
       preserveDrawingBuffer: options.preserveDrawingBuffer ?? false,
@@ -113,7 +150,8 @@ export class KinetaRenderer {
   ): RenderStats {
     const t0 = performance.now();
     const evaluated = evaluateSceneFrame(project, frameIndex);
-    const { width, height } = evaluated;
+    const { width, height, fps } = evaluated;
+    const renderPass: RenderPassMode = options.renderPass ?? 'beauty';
 
     if (this.targetCanvas.width !== width || this.targetCanvas.height !== height) {
       this.targetCanvas.width = width;
@@ -149,31 +187,39 @@ export class KinetaRenderer {
     ctx.save();
     ctx.clearRect(0, 0, width, height);
 
-    const { skyTopColor, skyBottomColor, fog, bloom } = evaluated.environment;
-    if (skyTopColor !== skyBottomColor) {
+    const { skyTopColor, skyBottomColor, fog, bloom, godRays, reflections, postProcess } =
+      evaluated.environment;
+
+    if (renderPass !== 'beauty') {
+      ctx.fillStyle = renderPass === 'silhouette' ? '#000000' : '#0B0C10';
+      ctx.fillRect(0, 0, width, height);
+    } else if (skyTopColor !== skyBottomColor) {
       const skyGrad = ctx.createLinearGradient(0, 0, 0, height);
       skyGrad.addColorStop(0, skyTopColor);
       skyGrad.addColorStop(1, skyBottomColor);
       ctx.fillStyle = skyGrad;
+      ctx.fillRect(0, 0, width, height);
     } else {
       ctx.fillStyle = evaluated.backgroundColor || '#121214';
+      ctx.fillRect(0, 0, width, height);
     }
-    ctx.fillRect(0, 0, width, height);
 
-    const grad = ctx.createRadialGradient(
-      width * 0.5,
-      height * 0.45,
-      Math.min(width, height) * 0.08,
-      width * 0.5,
-      height * 0.5,
-      Math.max(width, height) * 0.75
-    );
-    grad.addColorStop(0, 'rgba(226, 228, 233, 0.045)');
-    grad.addColorStop(1, 'rgba(0, 0, 0, 0.28)');
-    ctx.fillStyle = grad;
-    ctx.fillRect(0, 0, width, height);
+    if (renderPass === 'beauty') {
+      const grad = ctx.createRadialGradient(
+        width * 0.5,
+        height * 0.45,
+        Math.min(width, height) * 0.08,
+        width * 0.5,
+        height * 0.5,
+        Math.max(width, height) * 0.75
+      );
+      grad.addColorStop(0, 'rgba(226, 228, 233, 0.045)');
+      grad.addColorStop(1, 'rgba(0, 0, 0, 0.28)');
+      ctx.fillStyle = grad;
+      ctx.fillRect(0, 0, width, height);
+    }
 
-    if (options.showDepthGrid) {
+    if (options.showDepthGrid && renderPass === 'beauty') {
       this.drawDepthGrid(ctx, viewProj, width, height, project.physics?.floorY ?? -220);
     }
 
@@ -184,27 +230,57 @@ export class KinetaRenderer {
     const backendUsed: RenderStats['backendUsed'] =
       requestedBackend === 'cpu'
         ? 'cpu'
-        : (requestedBackend === 'auto' || requestedBackend === 'webgpu') && canWebGPU
+        : (requestedBackend === 'auto' || requestedBackend === 'webgpu') && canWebGPU && renderPass === 'beauty'
           ? 'webgpu'
           : canWebGL2
             ? 'webgl2'
             : 'cpu';
 
+    if (backendUsed === 'webgl2') {
+      this.webglPipeline.prepareShadowPass(evaluated.layers, evaluated.lights, frameIndex, fps);
+    }
+
     const defaultFloorY = project.physics?.floorY ?? -160;
 
-    for (const evLayer of evaluated.layers) {
+    // Planar mirror / water reflections pass before foreground draw
+    if (reflections.enabled && reflections.intensity > 0.01 && renderPass === 'beauty') {
+      this.renderPlanarReflections(
+        ctx,
+        width,
+        height,
+        camera,
+        viewProj,
+        evaluated,
+        reflections.planeY ?? defaultFloorY,
+        reflections.intensity,
+        reflections.roughness ?? 0.15,
+        backendUsed,
+        frameIndex,
+        fps,
+        fog
+      );
+    }
+
+    const layerById = new Map<string, EvaluatedLayer>();
+    for (const l of evaluated.layers) layerById.set(l.id, l);
+
+    const drawLayerOnto = (targetCtx: CanvasRenderingContext2D, evLayer: EvaluatedLayer) => {
       const dofBlur = this.computeDofBlur(camera, evLayer.cameraDistance);
       const totalBlur = evLayer.blur + dofBlur;
 
-      ctx.save();
+      targetCtx.save();
       if (totalBlur > 0.25) {
-        ctx.filter = `blur(${totalBlur.toFixed(1)}px)`;
+        targetCtx.filter = `blur(${totalBlur.toFixed(1)}px)`;
       }
+      const bm = evLayer.layer.blendMode;
+      if (bm === 'add') targetCtx.globalCompositeOperation = 'lighter';
+      else if (bm === 'screen') targetCtx.globalCompositeOperation = 'screen';
+      else if (bm === 'multiply') targetCtx.globalCompositeOperation = 'multiply';
 
       if (evLayer.kind === '3d') {
-        if (evLayer.layer.castGroundShadow) {
+        if (evLayer.layer.castGroundShadow && renderPass === 'beauty') {
           this.draw3DGroundShadow(
-            ctx,
+            targetCtx,
             viewProj,
             width,
             height,
@@ -219,12 +295,25 @@ export class KinetaRenderer {
             camera,
             evaluated.lights,
             evLayer,
-            fog
+            fog,
+            frameIndex,
+            fps
           );
           if (gpuCanvas) {
-            ctx.drawImage(gpuCanvas, 0, 0, width, height);
+            targetCtx.drawImage(gpuCanvas, 0, 0, width, height);
           } else {
-            render3DMeshSoftware(ctx, width, height, camera, evaluated.lights, evLayer, fog);
+            render3DMeshSoftware(
+              targetCtx,
+              width,
+              height,
+              camera,
+              evaluated.lights,
+              evLayer,
+              fog,
+              frameIndex,
+              fps,
+              renderPass
+            );
           }
         } else if (backendUsed === 'webgl2') {
           const glCanvas = this.webglPipeline.renderSingleMesh(
@@ -233,35 +322,131 @@ export class KinetaRenderer {
             camera,
             evaluated.lights,
             evLayer,
-            fog
+            fog,
+            frameIndex,
+            fps,
+            renderPass
           );
           if (glCanvas) {
-            ctx.drawImage(glCanvas, 0, 0, width, height);
+            targetCtx.drawImage(glCanvas, 0, 0, width, height);
           } else {
-            render3DMeshSoftware(ctx, width, height, camera, evaluated.lights, evLayer, fog);
+            render3DMeshSoftware(
+              targetCtx,
+              width,
+              height,
+              camera,
+              evaluated.lights,
+              evLayer,
+              fog,
+              frameIndex,
+              fps,
+              renderPass
+            );
           }
         } else {
-          render3DMeshSoftware(ctx, width, height, camera, evaluated.lights, evLayer, fog);
+          render3DMeshSoftware(
+            targetCtx,
+            width,
+            height,
+            camera,
+            evaluated.lights,
+            evLayer,
+            fog,
+            frameIndex,
+            fps,
+            renderPass
+          );
+        }
+        if (
+          evLayer.evaluatedBones &&
+          evLayer.evaluatedBones.length > 0 &&
+          !(evLayer.layer as Layer3D).skinWeights
+        ) {
+          this.renderSkeletonBones(targetCtx, viewProj, width, height, evLayer.evaluatedBones, evLayer.opacity);
         }
       } else if (evLayer.kind === '2.5d') {
-        this.render25DPlane(ctx, viewProj, width, height, camera.position, evLayer);
+        this.render25DPlane(targetCtx, viewProj, width, height, camera.position, evLayer);
       } else if (evLayer.kind === '2.7d') {
-        this.render27DLayer(ctx, viewProj, width, height, camera.position, evLayer);
+        this.render27DLayer(targetCtx, viewProj, width, height, camera.position, evLayer);
+        if (evLayer.evaluatedBones && evLayer.evaluatedBones.length > 0) {
+          this.renderSkeletonBones(targetCtx, viewProj, width, height, evLayer.evaluatedBones, evLayer.opacity);
+        }
       } else if (evLayer.kind === 'particles') {
-        this.renderParticlesLayer(ctx, viewProj, width, height, evLayer);
+        if (evLayer.volumeVoxels && evLayer.volumeVoxels.length > 0) {
+          this.renderVolumeVoxels(targetCtx, viewProj, width, height, evLayer.volumeVoxels, evLayer.opacity);
+        } else {
+          this.renderParticlesLayer(targetCtx, viewProj, width, height, evLayer);
+        }
+      } else if (evLayer.kind === 'volume') {
+        if (evLayer.volumeVoxels && evLayer.volumeVoxels.length > 0) {
+          this.renderVolumeVoxels(targetCtx, viewProj, width, height, evLayer.volumeVoxels, evLayer.opacity);
+        }
       } else if (evLayer.kind === '2d') {
-        this.render2DLayer(ctx, viewProj, width, height, camera.position, evLayer);
+        this.render2DLayer(targetCtx, viewProj, width, height, camera.position, evLayer);
       }
 
-      ctx.restore();
+      targetCtx.restore();
+    };
+
+    for (const evLayer of evaluated.layers) {
+      const maskCfg = evLayer.layer.mask;
+      const maskTarget = maskCfg ? layerById.get(maskCfg.targetLayerId) : undefined;
+      if (maskCfg && maskTarget) {
+        if (this.workCanvas.width !== width || this.workCanvas.height !== height) {
+          this.workCanvas.width = width;
+          this.workCanvas.height = height;
+          this.maskCanvas.width = width;
+          this.maskCanvas.height = height;
+        }
+        this.workCtx.clearRect(0, 0, width, height);
+        this.maskCtx.clearRect(0, 0, width, height);
+        drawLayerOnto(this.workCtx, evLayer);
+        drawLayerOnto(this.maskCtx, maskTarget);
+
+        if (maskCfg.mode === 'luma') {
+          const mImg = this.maskCtx.getImageData(0, 0, width, height);
+          const md = mImg.data;
+          for (let i = 0; i < md.length; i += 4) {
+            const lum = Math.round(0.2126 * md[i] + 0.7152 * md[i + 1] + 0.0722 * md[i + 2]);
+            md[i + 3] = Math.round((lum * md[i + 3]) / 255);
+          }
+          this.maskCtx.putImageData(mImg, 0, 0);
+        }
+
+        this.workCtx.save();
+        this.workCtx.globalCompositeOperation =
+          maskCfg.mode === 'alphaInverted' ? 'destination-out' : 'destination-in';
+        this.workCtx.drawImage(this.maskCanvas, 0, 0);
+        this.workCtx.restore();
+        ctx.drawImage(this.workCanvas, 0, 0);
+      } else {
+        drawLayerOnto(ctx, evLayer);
+      }
     }
 
-    if (bloom.enabled && bloom.intensity > 0.01) {
-      this.applyBloomPass(ctx, width, height, bloom.threshold, bloom.intensity);
-    }
+    if (renderPass === 'beauty') {
+      if (godRays.enabled && godRays.intensity > 0.01) {
+        this.applyGodRaysPass(
+          ctx,
+          viewProj,
+          camera,
+          width,
+          height,
+          evaluated.environment.sunDirection,
+          evaluated.environment.sunColor,
+          godRays
+        );
+      }
 
-    if (evaluated.activeCaption) {
-      this.renderKineticCaption(ctx, width, height, evaluated.activeCaption);
+      if (bloom.enabled && bloom.intensity > 0.01) {
+        this.applyBloomPass(ctx, width, height, bloom.threshold, bloom.intensity);
+      }
+
+      this.applyCinemaPostProcess(ctx, width, height, postProcess, frameIndex);
+
+      if (evaluated.activeCaption) {
+        this.renderKineticCaption(ctx, width, height, evaluated.activeCaption);
+      }
     }
 
     if (options.showSafeFrames) {
@@ -279,6 +464,350 @@ export class KinetaRenderer {
       backendUsed,
       evaluated,
     };
+  }
+
+  private renderPlanarReflections(
+    ctx: CanvasRenderingContext2D,
+    width: number,
+    height: number,
+    camera: EvaluatedCamera,
+    _viewProj: Mat4,
+    evaluated: EvaluatedFrame,
+    planeY: number,
+    intensity: number,
+    roughness: number,
+    backendUsed: RenderStats['backendUsed'],
+    frameIndex: number,
+    fps: number,
+    fog: FogConfig
+  ): void {
+    if (this.workCanvas.width !== width || this.workCanvas.height !== height) {
+      this.workCanvas.width = width;
+      this.workCanvas.height = height;
+    }
+    const wCtx = this.workCtx;
+    wCtx.clearRect(0, 0, width, height);
+
+    const reflectedCam: EvaluatedCamera = {
+      ...camera,
+      position: [camera.position[0], 2 * planeY - camera.position[1], camera.position[2]],
+      target: [camera.target[0], 2 * planeY - camera.target[1], camera.target[2]],
+    };
+    const rViewProj = mat4Multiply(
+      mat4Perspective(reflectedCam.fov, width / Math.max(1, height), reflectedCam.near, reflectedCam.far),
+      mat4LookAt(reflectedCam.position, reflectedCam.target)
+    );
+
+    for (const evLayer of evaluated.layers) {
+      if (evLayer.kind === '3d') {
+        const layer3d = evLayer.layer as Layer3D;
+        if (layer3d.material.shadingModel === 'water' || layer3d.meshType === 'plane') {
+          continue;
+        }
+        if (backendUsed === 'webgl2') {
+          const glCanvas = this.webglPipeline.renderSingleMesh(
+            width,
+            height,
+            reflectedCam,
+            evaluated.lights,
+            evLayer,
+            fog,
+            frameIndex,
+            fps,
+            'beauty'
+          );
+          if (glCanvas) wCtx.drawImage(glCanvas, 0, 0, width, height);
+        } else {
+          render3DMeshSoftware(
+            wCtx,
+            width,
+            height,
+            reflectedCam,
+            evaluated.lights,
+            evLayer,
+            fog,
+            frameIndex,
+            fps,
+            'beauty'
+          );
+        }
+      } else if (evLayer.kind === '2.7d') {
+        this.render27DLayer(wCtx, rViewProj, width, height, reflectedCam.position, evLayer);
+      }
+    }
+
+    ctx.save();
+    ctx.globalAlpha = Math.max(0, Math.min(1, intensity * 0.72));
+    if (roughness > 0.02) {
+      ctx.filter = `blur(${(roughness * 14).toFixed(1)}px)`;
+    }
+    ctx.drawImage(this.workCanvas, 0, 0);
+    ctx.restore();
+  }
+
+  private renderSkeletonBones(
+    ctx: CanvasRenderingContext2D,
+    viewProj: Mat4,
+    width: number,
+    height: number,
+    bones: EvaluatedBoneState[],
+    opacity: number
+  ): void {
+    ctx.save();
+    ctx.globalAlpha = opacity;
+    ctx.lineCap = 'round';
+    ctx.lineJoin = 'round';
+    for (const bone of bones) {
+      const a = projectWorldPoint(bone.worldHead, viewProj, width, height);
+      const b = projectWorldPoint(bone.worldTail, viewProj, width, height);
+      if (!a.visible && !b.visible) continue;
+      const persp = Math.max(0.25, (height * 0.8) / Math.max(120, (a.w + b.w) * 0.5));
+      const strokeW = Math.max(2, bone.radius * 2 * persp);
+      ctx.strokeStyle = bone.color;
+      ctx.lineWidth = strokeW;
+      ctx.beginPath();
+      ctx.moveTo(a.x, a.y);
+      ctx.lineTo(b.x, b.y);
+      ctx.stroke();
+
+      ctx.fillStyle = '#0B0C10';
+      ctx.beginPath();
+      ctx.arc(a.x, a.y, Math.max(2, strokeW * 0.38), 0, Math.PI * 2);
+      ctx.fill();
+    }
+    ctx.restore();
+  }
+
+  private renderVolumeVoxels(
+    ctx: CanvasRenderingContext2D,
+    viewProj: Mat4,
+    width: number,
+    height: number,
+    voxels: EvaluatedVolumeVoxel[],
+    layerOpacity: number
+  ): void {
+    for (const vox of voxels) {
+      const proj = projectWorldPoint(vox.position, viewProj, width, height);
+      if (!proj.visible) continue;
+      const persp = Math.max(0.25, (height * 0.9) / Math.max(120, proj.w));
+      const r = Math.max(3, vox.radius * persp);
+      const alpha = Math.max(0, Math.min(1, vox.opacity * layerOpacity));
+      if (alpha <= 0.01) continue;
+
+      const rgb = parseHexColorRgb(vox.colorHex);
+      const r8 = Math.round(rgb[0] * 255);
+      const g8 = Math.round(rgb[1] * 255);
+      const b8 = Math.round(rgb[2] * 255);
+
+      ctx.save();
+      const grad = ctx.createRadialGradient(proj.x, proj.y, 0, proj.x, proj.y, r);
+      grad.addColorStop(0, `rgba(${r8}, ${g8}, ${b8}, ${alpha.toFixed(3)})`);
+      grad.addColorStop(0.55, `rgba(${r8}, ${g8}, ${b8}, ${(alpha * 0.45).toFixed(3)})`);
+      grad.addColorStop(1, `rgba(${r8}, ${g8}, ${b8}, 0)`);
+      ctx.fillStyle = grad;
+      ctx.beginPath();
+      ctx.arc(proj.x, proj.y, r, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.restore();
+    }
+  }
+
+  private applyGodRaysPass(
+    ctx: CanvasRenderingContext2D,
+    viewProj: Mat4,
+    camera: EvaluatedCamera,
+    width: number,
+    height: number,
+    sunDirection: Vec3,
+    sunColor: string,
+    cfg: { intensity: number; decay: number; density: number; samples?: number }
+  ): void {
+    const sunWorld: Vec3 = [
+      camera.target[0] + sunDirection[0] * 1400,
+      camera.target[1] + sunDirection[1] * 1400,
+      camera.target[2] + sunDirection[2] * 1400,
+    ];
+    const proj = projectWorldPoint(sunWorld, viewProj, width, height);
+    const sx = proj.visible ? proj.x : width * 0.72;
+    const sy = proj.visible ? proj.y : height * 0.22;
+
+    const bw = Math.max(80, Math.round(width * 0.25));
+    const bh = Math.max(45, Math.round(height * 0.25));
+    if (this.bloomCanvas.width !== bw || this.bloomCanvas.height !== bh) {
+      this.bloomCanvas.width = bw;
+      this.bloomCanvas.height = bh;
+    }
+
+    const bCtx = this.bloomCtx;
+    bCtx.clearRect(0, 0, bw, bh);
+    bCtx.drawImage(this.targetCanvas, 0, 0, bw, bh);
+    const srcImg = bCtx.getImageData(0, 0, bw, bh);
+    const src = srcImg.data;
+    const outImg = bCtx.createImageData(bw, bh);
+    const out = outImg.data;
+
+    const sunX = (sx / width) * bw;
+    const sunY = (sy / height) * bh;
+    const sunRgb = parseHexColorRgb(sunColor);
+    const samples = Math.max(8, Math.min(36, cfg.samples ?? 20));
+    const decay = Math.max(0.75, Math.min(0.99, cfg.decay));
+    const density = Math.max(0.1, Math.min(2, cfg.density));
+    const intensity = Math.max(0, Math.min(2, cfg.intensity));
+
+    for (let y = 0; y < bh; y++) {
+      for (let x = 0; x < bw; x++) {
+        let cx = x;
+        let cy = y;
+        const stepX = ((x - sunX) / samples) * density;
+        const stepY = ((y - sunY) / samples) * density;
+        let illum = 1.0;
+        let accum = 0;
+        for (let s = 0; s < samples; s++) {
+          cx -= stepX;
+          cy -= stepY;
+          const ix = Math.max(0, Math.min(bw - 1, Math.round(cx)));
+          const iy = Math.max(0, Math.min(bh - 1, Math.round(cy)));
+          const idx = (iy * bw + ix) * 4;
+          const lum = (0.2126 * src[idx] + 0.7152 * src[idx + 1] + 0.0722 * src[idx + 2]) / 255;
+          const mask = lum > 0.3 ? lum : 0;
+          accum += mask * illum;
+          illum *= decay;
+        }
+        const di = (y * bw + x) * 4;
+        const rayVal = Math.min(1, (accum / samples) * intensity * 1.85);
+        out[di] = Math.round(rayVal * sunRgb[0] * 255);
+        out[di + 1] = Math.round(rayVal * sunRgb[1] * 255);
+        out[di + 2] = Math.round(rayVal * sunRgb[2] * 255);
+        out[di + 3] = 255;
+      }
+    }
+
+    bCtx.putImageData(outImg, 0, 0);
+    ctx.save();
+    ctx.globalCompositeOperation = 'lighter';
+    ctx.imageSmoothingEnabled = true;
+    ctx.drawImage(this.bloomCanvas, 0, 0, width, height);
+    ctx.restore();
+  }
+
+  private applyCinemaPostProcess(
+    ctx: CanvasRenderingContext2D,
+    width: number,
+    height: number,
+    cfg: PostProcessConfig,
+    frameIndex: number
+  ): void {
+    const tone = cfg.toneMapping ?? 'none';
+    const exposure = cfg.exposure ?? 1;
+    const contrast = cfg.contrast ?? 1;
+    const saturation = cfg.saturation ?? 1;
+    const ca = cfg.chromaticAberration ?? 0;
+    const vignette = cfg.vignette ?? 0;
+    const grain = cfg.filmGrain ?? 0;
+    const grade = cfg.colorGrade;
+
+    const needsPixelPass =
+      tone !== 'none' ||
+      Math.abs(exposure - 1) > 0.005 ||
+      Math.abs(contrast - 1) > 0.005 ||
+      Math.abs(saturation - 1) > 0.005 ||
+      ca > 0.001 ||
+      vignette > 0.001 ||
+      grain > 0.001 ||
+      Boolean(grade);
+
+    if (needsPixelPass) {
+      const img = ctx.getImageData(0, 0, width, height);
+      const data = img.data;
+      const copy = ca > 0.001 ? new Uint8ClampedArray(data) : null;
+      const caPx = Math.round(ca * 8);
+      const rng = mulberry32((frameIndex * 7919 + 1337) >>> 0);
+      const sh = grade?.shadowsRgb ?? [1, 1, 1];
+      const mid = grade?.midtonesRgb ?? [1, 1, 1];
+      const hi = grade?.highlightsRgb ?? [1, 1, 1];
+
+      for (let y = 0; y < height; y++) {
+        const ny = (y / height) * 2 - 1;
+        for (let x = 0; x < width; x++) {
+          const i = (y * width + x) * 4;
+          let r = data[i] / 255;
+          let g = data[i + 1] / 255;
+          let b = data[i + 2] / 255;
+
+          if (copy && caPx > 0) {
+            const rx = Math.max(0, Math.min(width - 1, x - caPx));
+            const bx = Math.max(0, Math.min(width - 1, x + caPx));
+            r = copy[(y * width + rx) * 4] / 255;
+            b = copy[(y * width + bx) * 4 + 2] / 255;
+          }
+
+          r *= exposure;
+          g *= exposure;
+          b *= exposure;
+
+          if (tone === 'aces') {
+            r = acesToneMapChannel(r);
+            g = acesToneMapChannel(g);
+            b = acesToneMapChannel(b);
+          } else if (tone === 'reinhard') {
+            r = r / (1 + r);
+            g = g / (1 + g);
+            b = b / (1 + b);
+          }
+
+          if (grade) {
+            const lum = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+            const wSh = Math.max(0, 1 - lum * 2);
+            const wHi = Math.max(0, lum * 2 - 1);
+            const wMid = Math.max(0, 1 - wSh - wHi);
+            r *= sh[0] * wSh + mid[0] * wMid + hi[0] * wHi;
+            g *= sh[1] * wSh + mid[1] * wMid + hi[1] * wHi;
+            b *= sh[2] * wSh + mid[2] * wMid + hi[2] * wHi;
+          }
+
+          r = (r - 0.5) * contrast + 0.5;
+          g = (g - 0.5) * contrast + 0.5;
+          b = (b - 0.5) * contrast + 0.5;
+
+          const l = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+          r = l + (r - l) * saturation;
+          g = l + (g - l) * saturation;
+          b = l + (b - l) * saturation;
+
+          if (vignette > 0.001) {
+            const nx = (x / width) * 2 - 1;
+            const distSq = nx * nx + ny * ny;
+            const vig = Math.max(0.1, 1 - distSq * vignette * 0.45);
+            r *= vig;
+            g *= vig;
+            b *= vig;
+          }
+
+          if (grain > 0.001) {
+            const gNoise = (rng() - 0.5) * grain * 0.16;
+            r += gNoise;
+            g += gNoise;
+            b += gNoise;
+          }
+
+          data[i] = Math.max(0, Math.min(255, Math.round(r * 255)));
+          data[i + 1] = Math.max(0, Math.min(255, Math.round(g * 255)));
+          data[i + 2] = Math.max(0, Math.min(255, Math.round(b * 255)));
+        }
+      }
+      ctx.putImageData(img, 0, 0);
+    }
+
+    const letterbox = cfg.letterboxAspect ?? 0;
+    if (letterbox > 0.5) {
+      const targetH = width / letterbox;
+      if (targetH < height) {
+        const barH = Math.round((height - targetH) * 0.5);
+        ctx.fillStyle = '#000000';
+        ctx.fillRect(0, 0, width, barH);
+        ctx.fillRect(0, height - barH, width, barH);
+      }
+    }
   }
 
   private draw3DGroundShadow(
@@ -338,7 +867,6 @@ export class KinetaRenderer {
     const data = img.data;
     const thresh255 = Math.max(10, Math.min(254, threshold * 255));
 
-    // Bright-pass threshold
     for (let i = 0; i < data.length; i += 4) {
       const lum = 0.2126 * data[i] + 0.7152 * data[i + 1] + 0.0722 * data[i + 2];
       if (lum <= thresh255) {
@@ -355,7 +883,6 @@ export class KinetaRenderer {
       }
     }
 
-    // Separable 5-tap box blur (horizontal then vertical)
     const tmp = new Uint8ClampedArray(data.length);
     const rad = 3;
     const span = rad * 2 + 1;
@@ -451,7 +978,6 @@ export class KinetaRenderer {
     const layer = evLayer.layer as Layer27D;
     const perspScale = this.computePerspectiveScale(evLayer.position, camPos, 45, height);
 
-    // 1. Optional elliptical ground shadow onto 3D floor plane
     if (layer.castGroundShadow) {
       const groundY = layer.groundY ?? -160;
       const shadowOrigin: Vec3 = [evLayer.position[0], groundY, evLayer.position[2]];
@@ -482,7 +1008,6 @@ export class KinetaRenderer {
       }
     }
 
-    // 2. Project sprite / rig center
     const projected = projectWorldPoint(evLayer.position, viewProj, width, height);
     if (!projected.visible) return;
 
@@ -503,7 +1028,6 @@ export class KinetaRenderer {
     if (layer.rig?.type === 'stickman') {
       const geom = computeStickmanGeometry(layer.rig, evLayer.localTimeSec, 1);
 
-      // Draw Y-up stickman geometry by flipping Y to Canvas Y-down
       ctx.save();
       ctx.scale(1, -1);
 
@@ -518,7 +1042,6 @@ export class KinetaRenderer {
         ctx.stroke();
       }
 
-      // Safety vest polygon
       ctx.fillStyle = geom.vestColor;
       ctx.beginPath();
       ctx.moveTo(geom.vestQuad[0][0], geom.vestQuad[0][1]);
@@ -531,7 +1054,6 @@ export class KinetaRenderer {
       ctx.lineWidth = 2;
       ctx.stroke();
 
-      // Head
       ctx.fillStyle = '#181B20';
       ctx.strokeStyle = geom.inkColor;
       ctx.lineWidth = 4;
@@ -540,14 +1062,12 @@ export class KinetaRenderer {
       ctx.fill();
       ctx.stroke();
 
-      // Helmet dome
       ctx.fillStyle = geom.helmetColor;
       ctx.beginPath();
       ctx.arc(geom.helmetArcCenter[0], geom.helmetArcCenter[1], geom.helmetRadius, 0.1, Math.PI - 0.1);
       ctx.closePath();
       ctx.fill();
 
-      // Facial expression in Y-up coordinates
       const hx = geom.headCenter[0];
       const hy = geom.headCenter[1];
       ctx.fillStyle = geom.inkColor;
@@ -818,22 +1338,63 @@ export class KinetaRenderer {
 
     if (layer.vector) {
       const v = layer.vector;
-      ctx.beginPath();
-      if (v.shape === 'circle' || v.shape === 'ring') {
-        const r = v.radius ?? 100;
-        ctx.arc(0, 0, r, 0, Math.PI * 2);
-        if (v.shape === 'ring' && v.innerRadius && v.innerRadius < r) {
-          ctx.moveTo(v.innerRadius, 0);
-          ctx.arc(0, 0, v.innerRadius, 0, Math.PI * 2, true);
+      if (v.shape === 'svgPath' && v.svgPath) {
+        let polys = parseSvgPathToPolylines(v.svgPath);
+        if (v.morphToSvgPath) {
+          const toPolys = parseSvgPathToPolylines(v.morphToSvgPath);
+          polys = morphSvgPolylines(polys, toPolys, evLayer.morphProgress ?? v.morphProgress ?? 0);
         }
-      } else if (v.shape === 'rect') {
-        const rw = v.width ?? 200;
-        const rh = v.height ?? 120;
-        drawRoundedRectPath(ctx, -rw / 2, -rh / 2, rw, rh, v.cornerRadius ?? 0);
-      } else if (v.shape === 'line') {
-        const rw = v.width ?? 240;
-        ctx.moveTo(-rw / 2, 0);
-        ctx.lineTo(rw / 2, 0);
+        const trimmed = trimSvgPolylines(
+          polys,
+          evLayer.trimStart ?? v.trimStart ?? 0,
+          evLayer.trimEnd ?? v.trimEnd ?? 1,
+          evLayer.trimOffset ?? v.trimOffset ?? 0
+        );
+        ctx.beginPath();
+        for (const poly of trimmed) {
+          if (poly.points.length < 2) continue;
+          ctx.moveTo(poly.points[0][0], poly.points[0][1]);
+          for (let i = 1; i < poly.points.length; i++) {
+            ctx.lineTo(poly.points[i][0], poly.points[i][1]);
+          }
+          if (poly.closed) ctx.closePath();
+        }
+      } else if (v.shape === 'polygon') {
+        const sides = Math.max(3, Math.round(v.sides ?? 6));
+        const r = v.radius ?? 100;
+        ctx.beginPath();
+        if (v.points && v.points.length >= 3) {
+          ctx.moveTo(v.points[0][0], v.points[0][1]);
+          for (let i = 1; i < v.points.length; i++) ctx.lineTo(v.points[i][0], v.points[i][1]);
+          ctx.closePath();
+        } else {
+          for (let i = 0; i < sides; i++) {
+            const ang = (i / sides) * Math.PI * 2 - Math.PI / 2;
+            const px = Math.cos(ang) * r;
+            const py = Math.sin(ang) * r;
+            if (i === 0) ctx.moveTo(px, py);
+            else ctx.lineTo(px, py);
+          }
+          ctx.closePath();
+        }
+      } else {
+        ctx.beginPath();
+        if (v.shape === 'circle' || v.shape === 'ring') {
+          const r = v.radius ?? 100;
+          ctx.arc(0, 0, r, 0, Math.PI * 2);
+          if (v.shape === 'ring' && v.innerRadius && v.innerRadius < r) {
+            ctx.moveTo(v.innerRadius, 0);
+            ctx.arc(0, 0, v.innerRadius, 0, Math.PI * 2, true);
+          }
+        } else if (v.shape === 'rect') {
+          const rw = v.width ?? 200;
+          const rh = v.height ?? 120;
+          drawRoundedRectPath(ctx, -rw / 2, -rh / 2, rw, rh, v.cornerRadius ?? 0);
+        } else if (v.shape === 'line') {
+          const rw = v.width ?? 240;
+          ctx.moveTo(-rw / 2, 0);
+          ctx.lineTo(rw / 2, 0);
+        }
       }
       if (v.fill) {
         ctx.fillStyle = v.fill;
@@ -842,6 +1403,8 @@ export class KinetaRenderer {
       if (v.stroke) {
         ctx.strokeStyle = v.stroke;
         ctx.lineWidth = v.strokeWidth ?? 2;
+        ctx.lineCap = 'round';
+        ctx.lineJoin = 'round';
         ctx.stroke();
       }
     }
@@ -980,6 +1543,12 @@ export class KinetaRenderer {
           ctx.save();
           ctx.globalAlpha = evLayer.opacity * g.opacity;
           ctx.fillStyle = t.color || '#F5F5F0';
+          if (t.strokeColor && (t.strokeWidth ?? 0) > 0) {
+            ctx.strokeStyle = t.strokeColor;
+            ctx.lineWidth = t.strokeWidth ?? 2;
+            ctx.lineJoin = 'round';
+            ctx.strokeText(g.text, cursorX, g.offsetY);
+          }
           if (spacing !== 0 && g.text.length > 1) {
             let charX = cursorX;
             for (const ch of g.text) {
