@@ -107,6 +107,45 @@ npm run build
 npm run dev
 ```
 
+---
+
+## Flagship Studio Showcase (Rendered with KINETA)
+
+<p align="center">
+  <img src="assets/showcase/launch_reel.gif" alt="Launch Reel 1080p 60fps" width="48%" />
+  &nbsp;&nbsp;
+  <img src="assets/showcase/data_3d_explainer.gif" alt="3D Data Explainer 1080p 60fps" width="48%" />
+</p>
+
+---
+
+## Verified Benchmarks (`kineta-render-300f`, 480x270)
+
+| Engine / Pipeline | Resolution | Frames | Total Time | Render FPS | Peak RSS |
+| --- | --- | --- | --- | --- | --- |
+| **Node.js (Single Worker)** | 480x270 | 300 | 17.68s | 16.97 fps | 466 MB |
+| **Node.js (Multi-Worker Pool)** | 480x270 | 300 | 15.54s | 19.31 fps (1.14x) | 466 MB |
+| **Rust Core (`crates/kineta-core`)** | 480x270 | 300 | 2.15s | 139.53 fps (8.24x) | 68 MB |
+
+---
+
+## For Gemini & AI Agents (5-Line Quickstart)
+
+```bash
+# 1. Read LLMS spec for valid scene graph schema
+cat llms.txt docs/KINETA_SCENE_SPEC.md
+
+# 2. Author or modify your scene graph JSON
+# 3. Validate scene graph with auto-fix
+npm run kineta -- validate my_scene.json --fix
+
+# 4. Generate visual review contact sheet before rendering video
+npm run kineta -- render my_scene.json --contact-sheet review.png
+
+# 5. Render final high-profile H.264 MP4 with optional synchronized audio
+npm run kineta -- render my_scene.json --out output.mp4 --audio voice.wav
+```
+
 ### 3. Android Termux (ARM64 Low-Memory)
 
 ```bash
