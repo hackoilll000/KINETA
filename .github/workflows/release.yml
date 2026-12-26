@@ -1,42 +1,45 @@
-name: Release Cross-Platform Binaries
+name: Release Prebuilt Binaries
 
 on:
   push:
     tags:
-      - "v*"
+      - 'v*'
 
 jobs:
-  build:
-    name: Build ${{ matrix.target }}
+  build-rust:
+    name: Build kineta-core (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
     strategy:
       matrix:
         include:
           - os: ubuntu-latest
-            target: x86_64-unknown-linux-gnu
-            bin: kineta
-          - os: ubuntu-latest
-            target: aarch64-unknown-linux-gnu
-            bin: kineta
+            target: linux-x64
+            bin_name: kineta-linux-x64
           - os: macos-latest
-            target: aarch64-apple-darwin
-            bin: kineta
+            target: macos-arm64
+            bin_name: kineta-macos-arm64
           - os: windows-latest
-            target: x86_64-pc-windows-msvc
-            bin: kineta.exe
-    runs-on: ${{ matrix.os }}
+            target: windows-x64
+            bin_name: kineta-windows-x64.exe
+
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: ${{ matrix.target }}
-      - name: Install ARM64 cross linker
-        if: matrix.target == 'aarch64-unknown-linux-gnu'
-        run: sudo apt-get update && sudo apt-get install -y gcc-aarch64-linux-gnu
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
       - name: Build release binary
-        env:
-          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
-        run: cargo build --release --manifest-path crates/kineta-core/Cargo.toml --target ${{ matrix.target }}
-      - uses: actions/upload-artifact@v4
+        run: cargo build --release --manifest-path crates/kineta-core/Cargo.toml
+      - name: Rename and move binary
+        run: |
+          mkdir -p bin
+          # Handle potential binary naming
+          if [ -f "crates/kineta-core/target/release/kineta${{ matrix.os == 'windows-latest' && '.exe' || '' }}" ]; then
+            cp crates/kineta-core/target/release/kineta${{ matrix.os == 'windows-latest' && '.exe' || '' }} bin/${{ matrix.bin_name }}
+          elif [ -f "target/release/kineta${{ matrix.os == 'windows-latest' && '.exe' || '' }}" ]; then
+            cp target/release/kineta${{ matrix.os == 'windows-latest' && '.exe' || '' }} bin/${{ matrix.bin_name }}
+          fi
+      - name: Release
+        uses: softprops/action-gh-release@v2
         with:
-          name: kineta-${{ matrix.target }}
-          path: target/${{ matrix.target }}/release/${{ matrix.bin }}
+          files: bin/*
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
