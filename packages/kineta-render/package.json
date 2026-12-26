@@ -1,6 +1,6 @@
 {
   "name": "@kineta/render",
-  "version": "0.1.0",
+  "version": "1.0.0",
   "author": "AYUSH MONDAL (YouTube: TRB FIREOPS)",
   "license": "Apache-2.0",
   "description": "Unified 3-tier deterministic 2D / 2.5D / 2.7D / 3D GPU and software renderer for KINETA.",

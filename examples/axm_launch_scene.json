@@ -1,5 +1,5 @@
 {
-  "$schema": "https://raw.githubusercontent.com/hackoilll000/kineta/main/packages/kineta-schema/schema/kineta.schema.json",
+  "$schema": "https://raw.githubusercontent.com/hackoilll000/KINETA/main/packages/kineta-schema/schema/kineta.schema.json",
   "version": "1.0",
   "meta": {
     "title": "AXM Launch KINETA Showcase",

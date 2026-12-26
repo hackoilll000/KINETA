@@ -1,7 +1,45 @@
+import { execFile } from 'node:child_process';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
+import { promisify } from 'node:util';
 import { renderVideoNodeFfmpeg } from '@kineta/mcp';
 import { validateKinetaProject, type KinetaProject } from '@kineta/schema';
+
+const execFileAsync = promisify(execFile);
+const REPO_ROOT = process.cwd();
+
+function pruneCacheDir(cacheDirPath: string): void {
+  try {
+    if (!fs.existsSync(cacheDirPath)) return;
+    const stats = fs.statSync(cacheDirPath);
+    if (!stats.isDirectory()) return;
+
+    let totalSize = 0;
+    const now = Date.now();
+    const maxAgeMs = 24 * 60 * 60 * 1000; // 24 hours
+    const maxSizeBytes = 500 * 1024 * 1024; // 500 MB
+
+    const entries = fs.readdirSync(cacheDirPath, { withFileTypes: true });
+    for (const ent of entries) {
+      const fullPath = path.join(cacheDirPath, ent.name);
+      try {
+        const st = fs.statSync(fullPath);
+        if (st.isFile()) {
+          totalSize += st.size;
+          const age = now - st.mtimeMs;
+          if (age > maxAgeMs || totalSize > maxSizeBytes) {
+            fs.unlinkSync(fullPath);
+          }
+        }
+      } catch {
+        // Ignore individual file errors during prune
+      }
+    }
+  } catch {
+    // Ignore cache prune errors
+  }
+}
 
 async function main() {
   const args = process.argv.slice(2);
@@ -9,10 +47,10 @@ async function main() {
 
   if (!cmd || cmd === 'help' || cmd === '--help') {
     console.log(`
-KINETA Headless CLI v1.0 (AI-Native Deterministic Motion Engine)
+KINETA Headless CLI v1.0.0 (AI-Native Deterministic Motion Engine)
 Usage:
   npm run kineta -- validate <scene.json>
-  npm run kineta -- render <scene.json> --out <output.mp4> [--audio <audio.wav>] [--fps <fps>] [--proxy <scale>] [--preset <standard|low-mem>]
+  npm run kineta -- render <scene.json> --out <output.mp4> [--engine auto|rust|node] [--audio <audio.wav>] [--fps <fps>] [--proxy <scale>] [--workers <n|auto>] [--aspect <16:9|9:16|1:1>] [--no-cache] [--preset standard|draft|low-mem]
     `);
     process.exit(0);
   }
@@ -23,7 +61,7 @@ Usage:
       console.error('Error: missing scene JSON path for validation.');
       process.exit(2);
     }
-    const abs = path.resolve(process.cwd(), scenePath);
+    const abs = path.resolve(REPO_ROOT, scenePath);
     if (!fs.existsSync(abs)) {
       console.error(`Error: scene file not found: ${abs}`);
       process.exit(2);
@@ -53,7 +91,11 @@ Usage:
     let audioPath: string | undefined = undefined;
     let fpsOverride: number | undefined = undefined;
     let proxyScale: number | undefined = undefined;
-    let preset: 'standard' | 'low-mem' = 'standard';
+    let workersArg: number | 'auto' = 'auto';
+    let aspectArg: string | undefined = undefined;
+    let engineArg: 'auto' | 'rust' | 'node' = 'auto';
+    let useCache = true;
+    let preset: 'standard' | 'draft' | 'low-mem' = 'standard';
 
     for (let i = 2; i < args.length; i++) {
       const a = args[i];
@@ -69,20 +111,54 @@ Usage:
       } else if (a === '--proxy' && args[i + 1]) {
         proxyScale = Number(args[i + 1]);
         i++;
+      } else if (a === '--workers' && args[i + 1]) {
+        const val = args[i + 1];
+        workersArg = val === 'auto' ? 'auto' : Math.max(1, Number(val) || 1);
+        i++;
+      } else if (a === '--aspect' && args[i + 1]) {
+        aspectArg = args[i + 1];
+        i++;
+      } else if (a === '--engine' && args[i + 1]) {
+        const e = args[i + 1].toLowerCase();
+        if (e === 'rust' || e === 'node' || e === 'auto') {
+          engineArg = e;
+        }
+        i++;
+      } else if (a === '--no-cache') {
+        useCache = false;
       } else if (a === '--preset' && args[i + 1]) {
-        preset = args[i + 1] === 'low-mem' ? 'low-mem' : 'standard';
+        const p = args[i + 1];
+        preset = p === 'draft' || p === 'low-mem' ? p : 'standard';
         i++;
       }
     }
 
-    const abs = path.resolve(process.cwd(), scenePath);
+    const abs = path.resolve(REPO_ROOT, scenePath);
     if (!fs.existsSync(abs)) {
       console.error(`Error: scene file not found: ${abs}`);
       process.exit(4);
     }
 
+    if (useCache) {
+      pruneCacheDir(path.resolve(REPO_ROOT, '.kineta-cache'));
+    }
+
     try {
       const json = JSON.parse(fs.readFileSync(abs, 'utf-8')) as KinetaProject;
+
+      if (aspectArg) {
+        if (aspectArg === '9:16') {
+          json.canvas.width = 1080;
+          json.canvas.height = 1920;
+        } else if (aspectArg === '1:1') {
+          json.canvas.width = 1080;
+          json.canvas.height = 1080;
+        } else if (aspectArg === '16:9') {
+          json.canvas.width = 1920;
+          json.canvas.height = 1080;
+        }
+      }
+
       const res = validateKinetaProject(json);
       if (!res.valid) {
         console.error(`Error: scene validation failed before render:`, JSON.stringify(res.issues, null, 2));
@@ -90,7 +166,7 @@ Usage:
       }
 
       if (audioPath) {
-        const absAudio = path.resolve(process.cwd(), audioPath);
+        const absAudio = path.resolve(REPO_ROOT, audioPath);
         if (fs.existsSync(absAudio)) {
           json.audioTracks = [
             ...(json.audioTracks ?? []),
@@ -104,11 +180,49 @@ Usage:
         }
       }
 
-      console.log(`[KINETA CLI] Rendering video from ${scenePath} -> ${outputPath}...`);
+      // Check Rust core binary availability for auto routing
+      const rustBinCandidates = [
+        path.resolve(REPO_ROOT, 'crates/kineta-core/target/release/kineta'),
+        path.resolve(REPO_ROOT, 'crates/kineta-core/target/release/kineta-core'),
+        path.resolve(REPO_ROOT, 'target/release/kineta'),
+      ];
+      const rustBinPath = rustBinCandidates.find((p) => fs.existsSync(p) && fs.statSync(p).isFile());
+      const useRustEngine = engineArg === 'rust' || (engineArg === 'auto' && Boolean(rustBinPath));
+
+      if (useRustEngine && rustBinPath) {
+        console.log(`[KINETA CLI] Engine: Rust Core (${rustBinPath}) -> ${scenePath} -> ${outputPath}`);
+        const rustArgs = [
+          'render',
+          scenePath,
+          '-o',
+          outputPath,
+          '--backend',
+          'auto',
+          '--preset',
+          preset === 'draft' ? 'low-mem' : preset,
+          ...(proxyScale ? ['--proxy', String(proxyScale)] : []),
+          ...(fpsOverride ? ['--fps-override', String(fpsOverride)] : []),
+          ...(useCache ? [] : ['--no-cache']),
+          '--json',
+        ];
+        const { stdout } = await execFileAsync(rustBinPath, rustArgs, { cwd: REPO_ROOT });
+        console.log(`[PASS] Rust Core render summary:`, stdout.trim());
+        process.exit(0);
+      } else if (engineArg === 'rust' && !rustBinPath) {
+        console.error(`Error: requested Rust engine but binary not found. Build via: cargo build --release --manifest-path crates/kineta-core/Cargo.toml`);
+        process.exit(4);
+      }
+
+      const effectiveWorkers =
+        workersArg === 'auto' ? Math.max(1, os.cpus().length - 1) : workersArg;
+
+      console.log(`[KINETA CLI] Engine: Node Worker Pool (workers=${effectiveWorkers}, aspect=${json.canvas.width}x${json.canvas.height}) -> ${scenePath} -> ${outputPath}`);
       const summary = await renderVideoNodeFfmpeg(json, path.dirname(abs), outputPath, {
-        preset,
+        preset: preset === 'draft' ? 'low-mem' : preset,
         proxyScale,
         fpsOverride,
+        workers: effectiveWorkers,
+        useCache,
       });
 
       console.log(`[PASS] Video successfully rendered:`, summary);

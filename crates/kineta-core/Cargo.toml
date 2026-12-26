@@ -1,8 +1,9 @@
 [package]
 name = "kineta-core"
-version = "0.2.0"
+version = "1.0.0"
 edition = "2021"
 license = "Apache-2.0"
+repository = "https://github.com/hackoilll000/KINETA"
 authors = ["AYUSH MONDAL (YouTube: TRB FIREOPS)"]
 description = "Cross-platform deterministic CLI, SHA-256/Blake3 delta render cache, multi-core rayon/SIMD software & optional wgpu GPU renderer, and streaming FFmpeg muxer for KINETA."
 

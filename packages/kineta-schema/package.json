@@ -1,6 +1,6 @@
 {
   "name": "@kineta/schema",
-  "version": "0.1.0",
+  "version": "1.0.0",
   "author": "AYUSH MONDAL (YouTube: TRB FIREOPS)",
   "license": "Apache-2.0",
   "description": "Strongly-typed JSON Scene Graph DSL, Draft 2020-12 schema, path-aware validator, and deterministic timeline evaluator for KINETA.",

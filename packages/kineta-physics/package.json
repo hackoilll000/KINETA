@@ -1,6 +1,6 @@
 {
   "name": "@kineta/physics",
-  "version": "0.1.0",
+  "version": "1.0.0",
   "author": "AYUSH MONDAL (YouTube: TRB FIREOPS)",
   "license": "Apache-2.0",
   "description": "Fixed-timestep, seeded deterministic 3D rigid-body & mechanism physics solver for KINETA.",

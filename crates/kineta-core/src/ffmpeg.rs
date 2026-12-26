@@ -65,15 +65,15 @@ pub fn probe_hardware_encoder() -> (&'static str, bool) {
 fn master_chain_for_preset(preset: Option<&str>) -> &'static str {
     match preset.unwrap_or("none") {
         "shorts-punchy" => {
-            "highpass=f=80,acompressor=threshold=-16dB:ratio=3:attack=5:release=80,loudnorm=I=-14:TP=-1.0:LRA=8"
+            "highpass=f=80,acompressor=threshold=-16dB:ratio=3:attack=5:release=80,loudnorm=I=-16:TP=-1.5:LRA=11,aresample=48000"
         }
         "podcast-clean" => {
-            "highpass=f=90,equalizer=f=3000:t=q:w=1.2:g=2,acompressor=threshold=-18dB:ratio=2.5:attack=8:release=120,loudnorm=I=-14:TP=-1.0:LRA=8"
+            "highpass=f=90,equalizer=f=3000:t=q:w=1.2:g=2,acompressor=threshold=-18dB:ratio=2.5:attack=8:release=120,loudnorm=I=-16:TP=-1.5:LRA=11,aresample=48000"
         }
         "cinema-warm" => {
-            "equalizer=f=120:t=q:w=1:g=1.5,lowpass=f=16000,acompressor=threshold=-20dB:ratio=2:attack=15:release=180,loudnorm=I=-14:TP=-1.0:LRA=8"
+            "equalizer=f=120:t=q:w=1:g=1.5,lowpass=f=16000,acompressor=threshold=-20dB:ratio=2:attack=15:release=180,loudnorm=I=-16:TP=-1.5:LRA=11,aresample=48000"
         }
-        _ => "loudnorm=I=-14:TP=-1.0:LRA=8",
+        _ => "loudnorm=I=-16:TP=-1.5:LRA=11,aresample=48000",
     }
 }
 
@@ -128,6 +128,11 @@ fn build_track_filter_ops(track: &AudioMuxTrack, project_duration_sec: f64) -> S
 
     let vol = track.volume.clamp(0.0, 2.0);
     ops.push(format!("volume={:.3}", vol));
+    ops.push(format!(
+        "apad=whole_dur={:.3},atrim=0:{:.3}",
+        project_duration_sec.max(0.1),
+        project_duration_sec.max(0.1)
+    ));
     ops.push("aformat=sample_rates=48000:sample_fmts=fltp:channel_layouts=stereo".to_string());
 
     ops.join(",")
@@ -147,6 +152,7 @@ impl FfmpegPipe {
     ) -> Result<Self> {
         let size_arg = format!("{}x{}", width, height);
         let fps_arg = format!("{:.3}", fps);
+        let dur_arg = format!("{:.3}", project_duration_sec);
 
         let mut cmd = Command::new("ffmpeg");
         cmd.args([
@@ -178,18 +184,31 @@ impl FfmpegPipe {
                 "+faststart",
             ]);
         } else {
-            let x264_preset = if preset == "ultrafast" {
-                "ultrafast"
-            } else {
+            let x264_preset = if preset == "draft" || preset == "low-mem" {
                 "veryfast"
+            } else {
+                "medium"
             };
+            let x264_crf = if preset == "draft" { "24" } else { "18" };
+            let g_size = (fps * 2.0).round() as i32;
+            let keyint = fps.round() as i32;
             cmd.args([
                 "-c:v",
                 "libx264",
+                "-profile:v",
+                "high",
+                "-level",
+                "4.1",
                 "-preset",
                 x264_preset,
                 "-crf",
-                "18",
+                x264_crf,
+                "-g",
+                &g_size.to_string(),
+                "-keyint_min",
+                &keyint.to_string(),
+                "-sc_threshold",
+                "40",
                 "-threads",
                 "0",
                 "-pix_fmt",
@@ -298,7 +317,8 @@ impl FfmpegPipe {
                 "2",
                 "-b:a",
                 "192k",
-                "-shortest",
+                "-t",
+                &dur_arg,
             ]);
         }
 
@@ -319,14 +339,18 @@ impl FfmpegPipe {
     }
 
     pub async fn write_frame(&mut self, rgba: &[u8]) -> Result<()> {
-        self.stdin
-            .write_all(rgba)
-            .await
-            .context("Failed to stream RGBA frame buffer to ffmpeg stdin.")
+        if let Err(e) = self.stdin.write_all(rgba).await {
+            // Gracefully ignore EPIPE if ffmpeg closed input stream early
+            if e.kind() == std::io::ErrorKind::BrokenPipe {
+                return Ok(());
+            }
+            return Err(e).context("Failed to stream RGBA frame buffer to ffmpeg stdin.");
+        }
+        Ok(())
     }
 
     pub async fn finish(mut self) -> Result<()> {
-        self.stdin.flush().await?;
+        let _ = self.stdin.flush().await;
         drop(self.stdin);
         let status = self.child.wait().await?;
         if !status.success() {

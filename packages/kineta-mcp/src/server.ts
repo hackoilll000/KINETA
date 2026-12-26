@@ -316,6 +316,7 @@ function buildTrackFilterOps(trk: ResolvedAudioTrack, projectDurationSec: number
 
   const vol = Math.max(0, Math.min(2, trk.volume));
   ops.push(`volume=${vol.toFixed(3)}`);
+  ops.push(`apad=whole_dur=${Math.max(0.1, projectDurationSec).toFixed(3)},atrim=0:${Math.max(0.1, projectDurationSec).toFixed(3)}`);
   ops.push('aformat=sample_rates=48000:sample_fmts=fltp:channel_layouts=stereo');
   return ops.join(',');
 }
@@ -1056,10 +1057,20 @@ export async function renderVideoNodeFfmpeg(
     ffmpegArgs.push(
       '-c:v',
       'libx264',
+      '-profile:v',
+      'high',
+      '-level',
+      '4.1',
       '-preset',
-      preset === 'low-mem' ? 'ultrafast' : 'veryfast',
+      preset === 'low-mem' ? 'medium' : 'fast',
       '-crf',
-      preset === 'low-mem' ? '20' : '18',
+      '18',
+      '-g',
+      String(fps * 2),
+      '-keyint_min',
+      String(fps),
+      '-sc_threshold',
+      '40',
       '-threads',
       '0'
     );
@@ -1151,8 +1162,7 @@ export async function renderVideoNodeFfmpeg(
       '-ac',
       '2',
       '-b:a',
-      '192k',
-      '-shortest'
+      '192k'
     );
   }
 
@@ -1162,6 +1172,10 @@ export async function renderVideoNodeFfmpeg(
     cwd: REPO_ROOT,
     shell: false,
     stdio: ['pipe', 'ignore', 'pipe'],
+  });
+
+  child.stdin.on('error', () => {
+    // Ignore EPIPE gracefully if ffmpeg closes input stream early
   });
 
   const stderrChunks: Buffer[] = [];

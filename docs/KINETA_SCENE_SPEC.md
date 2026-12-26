@@ -10,7 +10,7 @@ KINETA scenes are strongly-typed, 100% deterministic JSON scene graphs (`KinetaP
   "version": "1.0",
   "meta": {
     "title": "Scene Title",
-    "author": "Author Name",
+    "author": "AYUSH MONDAL",
     "description": "Short description",
     "seed": 42
   },
@@ -25,33 +25,59 @@ KINETA scenes are strongly-typed, 100% deterministic JSON scene graphs (`KinetaP
     "position": [0, 40, 1180],
     "target": [0, 0, 0],
     "fov": 44,
-    "rigMode": "free"
+    "rigMode": "free",
+    "keyframes": [
+      {
+        "timeSec": 0.0,
+        "easing": "easeInOutCubic",
+        "properties": { "position": [0, 40, 1180], "target": [0, 0, 0], "fov": 44 }
+      },
+      {
+        "timeSec": 5.0,
+        "easing": "easeInOutCubic",
+        "properties": { "position": [200, 120, 900], "target": [0, 20, 0], "fov": 50 }
+      }
+    ]
   },
-  "lights": [...],
-  "environment": {...},
-  "scenes": [...]
+  "environment": {
+    "grid": {
+      "enabled": true,
+      "color": "#38bdf8",
+      "opacity": 0.35,
+      "speed": 1.0
+    }
+  },
+  "scenes": [
+    {
+      "id": "scene_1",
+      "name": "Main Scene",
+      "startSec": 0.0,
+      "endSec": 5.0,
+      "transition": {
+        "type": "crossfade",
+        "durationSec": 0.4
+      },
+      "layers": [...]
+    }
+  ],
+  "captions": [
+    {
+      "word": "KINETA",
+      "startSec": 0.5,
+      "endSec": 1.5,
+      "emphasis": "highlight"
+    }
+  ]
 }
 ```
 
-## Layer Kinds (`kind`)
-
-1. **`2d`**: Text, shapes (`rect`, `circle`, `svgPath`), charts, and code blocks with staggered typography.
-2. **`2.5d`**: Frosted glass parallax cards, image planes, and HUD panels with blur and shadow config.
-3. **`2.7d`**: Camera-facing billboards, shadow planes, and stickman character rigs with poses/expressions.
-4. **`3d`**: Procedural meshes (`torusKnot`, `cube`, `sphere`, `cylinder`, `cone`, `icosahedron`, `cloth`, `instanced`) with PBR/cel/water materials.
-5. **`particles`**: Seeded particle emitters (`sparks`, `smoke`, `confetti`, `rain`).
-6. **`volume`**: Volumetric fluid/smoke/fire simulation grids.
-7. **`characterRig`**: Full-featured 2D/3D character rigs with lip-sync and auto-blink.
-8. **`video`**: Insert external video clips with optional chroma-keying.
-
-## Keyframes & Easing
-
-Layers support an optional `keyframes` array specifying properties at specific timestamps (`timeSec`) with easing curves (`linear`, `easeInCubic`, `easeOutCubic`, `easeInOutCubic`, `power4.in`, `power4.out`, `spring`).
-
-## Headless CLI Render
+## Headless CLI Render & Automation
 
 Render videos automatically via CLI:
 ```bash
 npm run kineta -- validate examples/axm_launch_scene.json
-npm run kineta -- render examples/axm_launch_scene.json --out output.mp4 --fps 30
+npm run kineta -- render examples/axm_launch_scene.json --out output.mp4 --workers auto --aspect 16:9 --audio assets/voice.wav
 ```
+- `--workers <n|auto>`: Multi-core parallel background thread rendering.
+- `--aspect <16:9|9:16|1:1>`: Social aspect-ratio layout adjustment.
+- `--no-cache`: Bypass delta cache to force fresh render.

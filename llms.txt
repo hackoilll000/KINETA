@@ -3,9 +3,9 @@
 > KINETA is an offline-first, deterministic 2D/2.5D/2.7D/3D motion graphics and video engine built for AI agents and creators.
 
 ## Documentation & Specs
-- [Scene Specification (`docs/KINETA_SCENE_SPEC.md`)](docs/KINETA_SCENE_SPEC.md) - Complete JSON scene schema guide for AI agents.
+- [Scene Specification (`docs/KINETA_SCENE_SPEC.md`)](docs/KINETA_SCENE_SPEC.md) - Complete JSON scene schema guide for AI agents (supports `camera.keyframes`, `transition`, `captions`, `environment.grid`).
 - [Starter Scene (`examples/axm_launch_scene.json`)](examples/axm_launch_scene.json) - Ready-to-render starter scene.
 
-## Headless CLI Commands
+## Headless CLI Commands & Flags
 - Validate scene: `npm run kineta -- validate <scene.json>`
-- Render video: `npm run kineta -- render <scene.json> --out <output.mp4>`
+- Render video: `npm run kineta -- render <scene.json> --out <output.mp4> --workers auto --aspect 16:9 --audio <voice.wav> --no-cache`
