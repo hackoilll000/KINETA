@@ -1,0 +1,82 @@
+{
+  "$schema": "https://raw.githubusercontent.com/hackoilll000/KINETA/main/packages/kineta-schema/schema/kineta.schema.json",
+  "version": "1.0",
+  "meta": {
+    "title": "ImagePlane and GlassCard Test",
+    "author": "AYUSH MONDAL",
+    "description": "Test scene for real imagePlane PNG/JPG rendering and multi-line glassCard text spacing.",
+    "seed": 42
+  },
+  "canvas": {
+    "width": 1920,
+    "height": 1080,
+    "fps": 30,
+    "durationSeconds": 3.0,
+    "backgroundColor": "#0b0d12"
+  },
+  "camera": {
+    "position": [0, 0, 1180],
+    "target": [0, 0, 0],
+    "fov": 44
+  },
+  "lights": [
+    {
+      "id": "key_light",
+      "type": "directional",
+      "color": "#ffffff",
+      "intensity": 1.2,
+      "direction": [-0.5, -0.8, -0.5],
+      "castShadow": false
+    }
+  ],
+  "scenes": [
+    {
+      "id": "main",
+      "name": "Main Scene",
+      "startSec": 0.0,
+      "endSec": 3.0,
+      "layers": [
+        {
+          "id": "img1",
+          "name": "Logo Image Plane",
+          "kind": "2.5d",
+          "planeType": "imagePlane",
+          "imageSrc": "assets/logo.jpg",
+          "fit": "contain",
+          "width": 450,
+          "height": 340,
+          "startSec": 0.0,
+          "endSec": 3.0,
+          "transform": {
+            "position": [-420, 0, 0],
+            "rotation": [0, 0, 0],
+            "scale": [1, 1, 1]
+          },
+          "opacity": 1.0
+        },
+        {
+          "id": "card1",
+          "name": "Glass Card with Multi-line Text",
+          "kind": "2.5d",
+          "planeType": "glassCard",
+          "width": 540,
+          "height": 340,
+          "cornerRadius": 16,
+          "title": "Kineta Studio Engine\nNext-Generation Motion Graphics",
+          "subtitle": "Zero text collision guaranteed with dynamic line-wrapping and spacing.",
+          "metricValue": "99.9%",
+          "metricLabel": "Determinism Accuracy",
+          "accentColor": "#3B82F6",
+          "startSec": 0.0,
+          "endSec": 3.0,
+          "transform": {
+            "position": [380, 0, 0],
+            "rotation": [0, 0, 0],
+            "scale": [1, 1, 1]
+          },
+          "opacity": 1.0
+        }
+      ]
+    }
+  ]
+}

@@ -54,7 +54,7 @@ import {
   type VideoLayer,
 } from '@kineta/schema';
 import type { Rgba } from './bitmapFont';
-import { drawTtfText, measureTtfTextWidth } from './ttfFont';
+import { drawTtfText, measureTtfTextWidth, wrapTextLines } from './ttfFont';
 import { getVideoClipDecoder, loadImageRgba, sampleBilinearRgba } from './videoDecoder';
 
 const loadedLocalGltfUrls = new Set<string>();
@@ -1140,14 +1140,164 @@ function drawVolumeVoxelsRgba(
   }
 }
 
+function pointInTriangle(
+  x: number,
+  y: number,
+  p0: { x: number; y: number },
+  p1: { x: number; y: number },
+  p2: { x: number; y: number }
+): { w1: number; w2: number; w3: number } | null {
+  const denominator = (p1.y - p2.y) * (p0.x - p2.x) + (p2.x - p1.x) * (p0.y - p2.y);
+  if (Math.abs(denominator) < 1e-6) return null;
+  const w1 = ((p1.y - p2.y) * (x - p2.x) + (p2.x - p1.x) * (y - p2.y)) / denominator;
+  const w2 = ((p2.y - p0.y) * (x - p2.x) + (p0.x - p2.x) * (y - p2.y)) / denominator;
+  const w3 = 1 - w1 - w2;
+  if (w1 >= -1e-4 && w2 >= -1e-4 && w3 >= -1e-4) {
+    return { w1, w2, w3 };
+  }
+  return null;
+}
+
+function rasterizeImagePlane(
+  buf: Uint8Array,
+  w: number,
+  h: number,
+  viewProj: Float32Array,
+  ev: EvaluatedLayer,
+  baseDir?: string
+): void {
+  const layer = ev.layer as Layer25D;
+  const hw = (layer.width * ev.scale[0]) / 2;
+  const hh = (layer.height * ev.scale[1]) / 2;
+  const model =
+    ev.worldMatrix.length === 16
+      ? new Float32Array(ev.worldMatrix)
+      : mat4FromTRS(ev.position, ev.rotation, [1, 1, 1]);
+
+  const localCorners: Vec3[] = [
+    [-hw, hh, 0],
+    [hw, hh, 0],
+    [hw, -hh, 0],
+    [-hw, -hh, 0],
+  ];
+  const screenPts = localCorners.map((c) => projectWorldPoint(transformPointMat4(model, c), viewProj, w, h));
+  if (screenPts.some((p) => !p.visible)) return;
+
+  const [c0, c1, c2, c3] = screenPts;
+  const raster = layer.imageSrc ? loadImageRgba(layer.imageSrc, baseDir) : null;
+
+  if (!raster) {
+    const fillCol: Rgba = [32, 36, 44, Math.round(230 * ev.opacity)];
+    const borderCol: Rgba = [245, 245, 240, Math.round(80 * ev.opacity)];
+    rasterizeTriangleZ(buf, null, w, h, { x: c0.x, y: c0.y, depth: 0 }, { x: c1.x, y: c1.y, depth: 0 }, { x: c2.x, y: c2.y, depth: 0 }, fillCol);
+    rasterizeTriangleZ(buf, null, w, h, { x: c0.x, y: c0.y, depth: 0 }, { x: c2.x, y: c2.y, depth: 0 }, { x: c3.x, y: c3.y, depth: 0 }, fillCol);
+    drawThickLine(buf, w, h, c0.x, c0.y, c1.x, c1.y, 1, borderCol);
+    drawThickLine(buf, w, h, c1.x, c1.y, c2.x, c2.y, 1, borderCol);
+    drawThickLine(buf, w, h, c2.x, c2.y, c3.x, c3.y, 1, borderCol);
+    drawThickLine(buf, w, h, c3.x, c3.y, c0.x, c0.y, 1, borderCol);
+    drawTtfText(buf, w, h, `[Missing Image: ${layer.imageSrc ?? 'none'}]`, (c0.x + c2.x) * 0.5, (c0.y + c2.y) * 0.5, 10, [245, 245, 240, 200], 'center');
+    return;
+  }
+
+  let minX = Math.floor(Math.min(c0.x, c1.x, c2.x, c3.x));
+  let maxX = Math.ceil(Math.max(c0.x, c1.x, c2.x, c3.x));
+  let minY = Math.floor(Math.min(c0.y, c1.y, c2.y, c3.y));
+  let maxY = Math.ceil(Math.max(c0.y, c1.y, c2.y, c3.y));
+
+  minX = Math.max(0, minX);
+  maxX = Math.min(w - 1, maxX);
+  minY = Math.max(0, minY);
+  maxY = Math.min(h - 1, maxY);
+
+  const fit = layer.fit ?? 'cover';
+  const imgW = raster.width;
+  const imgH = raster.height;
+  const aspectImg = imgW / imgH;
+  const quadW = Math.hypot(c1.x - c0.x, c1.y - c0.y);
+  const quadH = Math.hypot(c3.x - c0.x, c3.y - c0.y);
+  const aspectQuad = Math.max(1, quadW) / Math.max(1, quadH);
+
+  for (let py = minY; py <= maxY; py++) {
+    for (let px = minX; px <= maxX; px++) {
+      let bary = pointInTriangle(px, py, c0, c1, c2);
+      let uvU = 0;
+      let uvV = 0;
+      let inside = false;
+      if (bary) {
+        uvU = bary.w1 * 0 + bary.w2 * 1 + bary.w3 * 1;
+        uvV = bary.w1 * 0 + bary.w2 * 0 + bary.w3 * 1;
+        inside = true;
+      } else {
+        bary = pointInTriangle(px, py, c0, c2, c3);
+        if (bary) {
+          uvU = bary.w1 * 0 + bary.w2 * 1 + bary.w3 * 0;
+          uvV = bary.w1 * 0 + bary.w2 * 1 + bary.w3 * 1;
+          inside = true;
+        }
+      }
+
+      if (!inside) continue;
+
+      let finalU = uvU;
+      let finalV = uvV;
+      if (fit === 'cover') {
+        if (aspectQuad > aspectImg) {
+          const scaleY = aspectImg / aspectQuad;
+          finalV = (uvV - 0.5) * scaleY + 0.5;
+        } else {
+          const scaleX = aspectQuad / aspectImg;
+          finalU = (uvU - 0.5) * scaleX + 0.5;
+        }
+      } else if (fit === 'contain') {
+        if (aspectQuad > aspectImg) {
+          const scaleX = aspectQuad / aspectImg;
+          finalU = (uvU - 0.5) / scaleX + 0.5;
+        } else {
+          const scaleY = aspectImg / aspectQuad;
+          finalV = (uvV - 0.5) / scaleY + 0.5;
+        }
+        if (finalU < 0 || finalU > 1 || finalV < 0 || finalV > 1) {
+          continue;
+        }
+      }
+
+      finalU = Math.max(0, Math.min(1, finalU));
+      finalV = Math.max(0, Math.min(1, finalV));
+
+      const [r01, g01, b01, a01] = sampleBilinearRgba(raster, finalU, finalV);
+      const alpha = a01 * ev.opacity;
+      if (alpha > 0.01) {
+        blendPx(buf, w, h, px, py, [
+          Math.round(r01 * 255),
+          Math.round(g01 * 255),
+          Math.round(b01 * 255),
+          Math.round(alpha * 255),
+        ]);
+      }
+    }
+  }
+
+  const borderCol: Rgba = [245, 245, 240, Math.round(64 * ev.opacity)];
+  drawThickLine(buf, w, h, c0.x, c0.y, c1.x, c1.y, 1, borderCol);
+  drawThickLine(buf, w, h, c1.x, c1.y, c2.x, c2.y, 1, borderCol);
+  drawThickLine(buf, w, h, c2.x, c2.y, c3.x, c3.y, 1, borderCol);
+  drawThickLine(buf, w, h, c3.x, c3.y, c0.x, c0.y, 1, borderCol);
+}
+
 function rasterize25DCard(
   buf: Uint8Array,
   w: number,
   h: number,
   viewProj: Float32Array,
-  ev: EvaluatedLayer
+  ev: EvaluatedLayer,
+  baseDir?: string
 ): void {
   const layer = ev.layer as Layer25D;
+  if (layer.planeType === 'imagePlane' || layer.imageSrc) {
+    rasterizeImagePlane(buf, w, h, viewProj, ev, baseDir);
+    return;
+  }
+
   const hw = (layer.width * ev.scale[0]) / 2;
   const hh = (layer.height * ev.scale[1]) / 2;
   const model =
@@ -1182,26 +1332,54 @@ function rasterize25DCard(
   const scale = Math.max(0.45, Math.min(1.6, cardPxH / 220));
   const leftX = (c0.x + c3.x) * 0.5 + 16 * scale;
   const topY = (c0.y + c1.y) * 0.5;
+  const maxTextW = Math.max(20, cardPxW - 28 * scale);
 
+  const titleFs = Math.max(9, Math.round(12 * scale));
+  const subFs = Math.max(8, Math.round(10 * scale));
+  const metricValFs = Math.max(12, Math.round(20 * scale));
+  const metricLblFs = Math.max(8, Math.round(10 * scale));
+
+  const titleLines = layer.title && cardPxW > 40 ? wrapTextLines(layer.title, titleFs, maxTextW) : [];
+  const subtitleLines = layer.subtitle && cardPxW > 40 ? wrapTextLines(layer.subtitle, subFs, maxTextW) : [];
+
+  let currentY = topY + 18 * scale;
   if (layer.metricLabel && cardPxW > 40) {
-    drawTtfText(buf, w, h, layer.metricLabel, leftX, topY + 18 * scale, Math.max(8, Math.round(10 * scale)), [142, 146, 155, Math.round(255 * ev.opacity)], 'left', {
-      maxWidth: cardPxW - 28 * scale,
-    });
+    drawTtfText(buf, w, h, layer.metricLabel, leftX, currentY, metricLblFs, [142, 146, 155, Math.round(255 * ev.opacity)], 'left', { maxWidth: maxTextW });
+    currentY += 16 * scale;
   }
   if (layer.metricValue && cardPxW > 40) {
-    drawTtfText(buf, w, h, layer.metricValue, leftX, topY + 42 * scale, Math.max(12, Math.round(20 * scale)), accentCol, 'left', {
-      maxWidth: cardPxW - 28 * scale,
-    });
+    drawTtfText(buf, w, h, layer.metricValue, leftX, currentY, metricValFs, accentCol, 'left', { maxWidth: maxTextW });
   }
-  if (layer.title && cardPxW > 40) {
-    drawTtfText(buf, w, h, layer.title, leftX, topY + cardPxH - 34 * scale, Math.max(9, Math.round(12 * scale)), [245, 245, 240, Math.round(255 * ev.opacity)], 'left', {
-      maxWidth: cardPxW - 28 * scale,
-    });
+
+  const bottomLimitY = topY + cardPxH - 12 * scale;
+  const subLineH = subFs * 1.3;
+  const titleLineH = titleFs * 1.3;
+  const totalSubH = subtitleLines.length * subLineH;
+  const totalTitleH = titleLines.length * titleLineH;
+  const minGap = Math.max(10, 8 * scale);
+
+  let subStartY = bottomLimitY - totalSubH;
+  let titleStartY = subStartY - minGap - totalTitleH;
+  const minTitleY = topY + 50 * scale;
+  if (titleStartY < minTitleY) {
+    titleStartY = minTitleY;
+    subStartY = titleStartY + totalTitleH + minGap;
   }
-  if (layer.subtitle && cardPxW > 40) {
-    drawTtfText(buf, w, h, layer.subtitle, leftX, topY + cardPxH - 16 * scale, Math.max(8, Math.round(10 * scale)), [142, 146, 155, Math.round(255 * ev.opacity)], 'left', {
-      maxWidth: cardPxW - 28 * scale,
-    });
+
+  if (titleLines.length > 0 && cardPxW > 40) {
+    let ty = titleStartY;
+    for (const line of titleLines) {
+      drawTtfText(buf, w, h, line, leftX, ty, titleFs, [245, 245, 240, Math.round(255 * ev.opacity)], 'left', { maxWidth: maxTextW });
+      ty += titleLineH;
+    }
+  }
+
+  if (subtitleLines.length > 0 && cardPxW > 40) {
+    let sy = subStartY;
+    for (const line of subtitleLines) {
+      drawTtfText(buf, w, h, line, leftX, sy, subFs, [142, 146, 155, Math.round(255 * ev.opacity)], 'left', { maxWidth: maxTextW });
+      sy += subLineH;
+    }
   }
 }
 
@@ -2523,7 +2701,7 @@ function renderSinglePassEvaluated(
         drawSkeletonBonesRgba(targetBuf, w, h, viewProj, ev.evaluatedBones, ev.opacity);
       }
     } else if (resolvedKind === '2.5d') {
-      rasterize25DCard(targetBuf, w, h, viewProj, ev);
+      rasterize25DCard(targetBuf, w, h, viewProj, ev, opts.baseDir);
     } else if (resolvedKind === '2.7d') {
       rasterize27DLayer(targetBuf, w, h, viewProj, ev);
       if (ev.evaluatedBones && ev.evaluatedBones.length > 0) {

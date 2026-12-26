@@ -314,6 +314,7 @@ export interface Layer25D extends BaseLayer {
   metricLabel?: string;
   accentColor?: string;
   imageSrc?: string;
+  fit?: 'cover' | 'contain' | 'fill';
   glass?: GlassConfig;
   shadow?: ShadowConfig;
 }
